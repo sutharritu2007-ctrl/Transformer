@@ -2,37 +2,58 @@ body{
     padding: 0;
     margin: 0;
     background-color: #e0b1cb;
+    min-width: 360px;
+    font-family: system-ui, -apple-system, sans-serif;
 }
-
 
 header{
     text-align: center;
     color: #231942;
-    font-size: 50px;
+    font-size: 28px;
     font-family: Bitcount Ink, sans-serif;
+    padding: 16px 8px;
+    margin: 0;
 }
 
 #desc{
-    font-size: 25px;
+    font-size: 14px;
     text-align: center;
     color: #231942;
+    margin: 8px 16px;
 }
+
 #prompt{
-    height:30px;
+    height: 36px;
+    width: 90%;
+    max-width: 320px;
     text-align: center;
-    justify-content: center;
-    border-radius: 15px;
+    border-radius: 8px;
+    border: 1px solid #ccc;
+    padding: 0 12px;
+    font-size: 14px;
     display: block;
-    margin: 0 auto;
+    margin: 8px auto;
+    box-sizing: border-box;
 }
-#submit,#inspect,#download{
-    height:30px;
+
+button{
+    height: 36px;
+    min-width: 120px;
     text-align: center;
-    justify-content: center;
-    border-radius: 15px;
+    border-radius: 8px;
+    border: none;
+    background: #231942;
+    color: #e0b1cb;
+    font-size: 14px;
+    font-weight: 500;
     display: block;
     margin: 8px auto;
     cursor: pointer;
+    transition: opacity 0.15s, background 0.15s;
+}
+
+button:hover:not(:disabled) {
+    background: #3d2d6b;
 }
 
 button:disabled{
@@ -40,11 +61,106 @@ button:disabled{
     cursor: not-allowed;
 }
 
+button.secondary {
+    background: #fff;
+    color: #231942;
+    border: 1px solid #231942;
+}
+
+button.secondary:hover:not(:disabled) {
+    background: #f5eef8;
+}
+
 #status{
     min-height: 1.2em;
-    margin: 12px;
+    margin: 12px 16px;
     text-align: center;
     color: #231942;
+    font-size: 13px;
+}
+
+.section {
+    padding: 0 16px 16px;
+}
+
+.hidden {
+    display: none !important;
+}
+
+h3 {
+    margin: 16px 0 8px;
+    font-size: 16px;
+    color: #231942;
+    text-align: center;
+}
+
+.setting-group {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin: 16px 0;
+}
+
+label {
+    font-size: 13px;
+    color: #231942;
+    font-weight: 500;
+}
+
+input[type="password"], input[type="text"] {
+    height: 36px;
+    padding: 0 12px;
+    border-radius: 8px;
+    border: 1px solid #ccc;
+    font-size: 14px;
+    box-sizing: border-box;
+}
+
+.hint {
+    margin: 0;
+    font-size: 11px;
+    color: #665a7a;
+}
+
+.hint a {
+    color: #231942;
+}
+
+.status {
+    margin: 8px 0 0;
+    font-size: 12px;
+    text-align: center;
+}
+
+.status.success { color: #166534; }
+.status.error { color: #991b1b; }
+
+#plan-preview-section {
+    padding: 16px;
+}
+
+#plan-intent {
+    font-weight: 600;
+    color: #231942;
+    margin-bottom: 4px;
+}
+
+#plan-summary {
+    font-size: 13px;
+    color: #665a7a;
+    margin-bottom: 12px;
+}
+
+.plan-json {
+    background: #1e1e1e;
+    color: #d4d4d4;
+    padding: 12px;
+    border-radius: 8px;
+    font-size: 11px;
+    max-height: 200px;
+    overflow: auto;
+    margin-bottom: 12px;
+    font-family: 'Monaco', 'Menlo', monospace;
 }
 
 

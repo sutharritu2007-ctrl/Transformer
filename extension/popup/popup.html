@@ -16,17 +16,41 @@
             Transform Your page
         </p>
      </header>
-     <section>
-         <p id ="desc">
+     <section id="main-section">
+         <p id="desc">
             I want this website to look like...
         </p>
-        <input type="text" id="prompt" placeholder="spider-man themed">
+        <input type="text" id="prompt" placeholder="e.g., modern dark dashboard with sidebar">
         <br>
-    <button id="submit">Transform</button>
-    <button id="inspect">Inspect Page</button>
-    <button id="download" disabled>Download JSON</button>
-    <p id="status" role="status" aria-live="polite">Inspect a page first. Download unlocks after inspection.</p>
+        <button id="submit" disabled>Transform</button>
+        <button id="inspect">Inspect Page</button>
+        <button id="download" disabled>Download JSON</button>
+        <button id="settings-btn" class="secondary">Settings</button>
+        <p id="status" role="status" aria-live="polite">Inspect a page first. Download unlocks after inspection.</p>
      </section>
+
+     <section id="settings-section" class="hidden">
+        <h3>Settings</h3>
+        <div class="setting-group">
+          <label for="api-key">Gemini API Key</label>
+          <input type="password" id="api-key" placeholder="Enter your Gemini API key">
+          <p class="hint">Development only - stored locally unencrypted. <a href="https://aistudio.google.com/apikey" target="_blank">Get key</a></p>
+          <button id="save-key">Save Key</button>
+          <button id="clear-key" class="secondary">Clear Key</button>
+          <p id="key-status" class="status"></p>
+        </div>
+        <button id="back-btn">Back</button>
+     </section>
+
+     <section id="plan-preview-section" class="hidden">
+        <h3>Transformation Plan Preview</h3>
+        <p id="plan-intent"></p>
+        <p id="plan-summary"></p>
+        <pre id="plan-json" class="plan-json"></pre>
+        <button id="apply-plan">Apply Plan</button>
+        <button id="cancel-plan" class="secondary">Cancel</button>
+     </section>
+
      <script src="popup.js"></script>
 </body>
 </html>

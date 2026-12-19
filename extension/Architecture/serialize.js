@@ -10,6 +10,11 @@ export const NODE_KEYS = new Set([
   'ik', 'dis', 'req', 'lk', 'p', 'sr', 'omit', 'rep', 'cw',
 ]);
 
+// Region keys allowed in the planner view (separate from node keys)
+export const REGION_KEYS = new Set([
+  'id', 'role', 'kind', 'nodes', 'conf', 'ev', 'bg',
+]);
+
 function serializeNode(rec, children) {
   const n = { t: rec.tag };
   if (children.length > 0) n.c = children;
@@ -37,6 +42,14 @@ function serializeNode(rec, children) {
 }
 
 const round1 = (n) => Math.round(n * 10) / 10;
+
+function filterRegion(region) {
+  const filtered = {};
+  for (const key of REGION_KEYS) {
+    if (region[key] !== undefined) filtered[key] = region[key];
+  }
+  return filtered;
+}
 
 // Replace folded wrappers by the single child they wrap (recursively), drop
 // invisible empty leaves, and count how many wrappers were folded above each
@@ -71,12 +84,13 @@ export function serialize({ records, stats, warnings, styles, timers, config, me
   for (const [name, ms] of Object.entries(timers)) timersMs[name] = round1(ms);
 
   const normalizedInferred = inferred && typeof inferred === 'object' ? inferred : { regions: [], groups: [] };
+  const regionsFiltered = (normalizedInferred.regions || []).map(filterRegion);
   const overview = normalizedInferred.overview || {
     pageSummary: {
-      regionCount: (normalizedInferred.regions || []).length,
+      regionCount: regionsFiltered.length,
       groupCount: (normalizedInferred.groups || []).length,
     },
-    regions: (normalizedInferred.regions || []).slice(0, 8).map((r) => ({ id: r.id, role: r.role, kind: r.kind, conf: r.conf })),
+    regions: regionsFiltered.slice(0, 8).map((r) => ({ id: r.id, role: r.role, kind: r.kind, conf: r.conf, bg: r.bg })),
     groups: (normalizedInferred.groups || []).slice(0, 8).map((g) => ({ id: g.id, kind: g.kind, count: g.count, conf: g.conf, parent: g.parent })),
   };
 
@@ -97,7 +111,7 @@ export function serialize({ records, stats, warnings, styles, timers, config, me
     styles: styles.table,
     overview,
     inferred: {
-      regions: normalizedInferred.regions || [],
+      regions: regionsFiltered,
       groups: normalizedInferred.groups || [],
     },
     diag: { stats, timersMs, styleCount: styles.size, bytes: 0, totalMs: 0 },

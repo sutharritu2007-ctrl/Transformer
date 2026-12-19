@@ -27,20 +27,50 @@ const HIDDEN_SUBTREE_WARN_MIN = 20;
 
 function collectMeta(epoch) {
   const de = document.documentElement;
+  const rootStyle = getComputedStyle(de);
+  const cs = rootStyle.colorScheme;
+  const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
   return {
     host: location.hostname,
     title: (document.title || '').replace(/\s+/g, ' ').trim().slice(0, 120),
-    dir: getComputedStyle(de).direction,
+    dir: rootStyle.direction,
     viewport: [window.innerWidth, window.innerHeight],
     scroll: [Math.round(window.scrollX), Math.round(window.scrollY)],
     docSize: [de.scrollWidth, de.scrollHeight],
     epoch,
+    colorScheme: (cs && cs !== 'normal') ? cs : (prefersDark ? 'dark' : 'light'),
+    rootVars: collectRootVars(rootStyle),
   };
+}
+
+function collectRootVars(rootStyle) {
+  const vars = {};
+  try {
+    for (let i = 0; i < rootStyle.length; i++) {
+      const name = rootStyle[i];
+      if (name.startsWith('--')) {
+        vars[name] = rootStyle.getPropertyValue(name).trim();
+      }
+    }
+  } catch (_) {}
+  return Object.keys(vars).length ? vars : undefined;
 }
 
 function areaOfBox(box) {
   if (!Array.isArray(box) || box.length < 4) return 0;
   return Math.max(0, box[2]) * Math.max(0, box[3]);
+}
+
+function computeEffectiveBg(el) {
+  let current = el;
+  while (current && current !== document) {
+    const bg = getComputedStyle(current).backgroundColor;
+    if (bg && bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)') {
+      return bg;
+    }
+    current = current.parentElement;
+  }
+  return getComputedStyle(document.documentElement).backgroundColor || '#ffffff';
 }
 
 function overlaps(a, b) {
@@ -235,14 +265,19 @@ function inferBlueprint(records) {
   const regions = mergeCandidates(regionCandidates)
     .filter((region) => region.conf >= 0.42)
     .slice(0, 12)
-    .map((region) => ({
-      id: region.id,
-      role: region.role,
-      kind: region.kind,
-      nodes: region.nodes,
-      conf: region.conf,
-      ev: region.ev,
-    }));
+    .map((region) => {
+      const primaryNode = byId.get(region.nodes[0]);
+      const effectiveBg = primaryNode?.el ? computeEffectiveBg(primaryNode.el) : null;
+      return {
+        id: region.id,
+        role: region.role,
+        kind: region.kind,
+        nodes: region.nodes,
+        conf: region.conf,
+        ev: region.ev,
+        bg: effectiveBg,
+      };
+    });
 
   const groups = [];
   const groupParents = new Set();

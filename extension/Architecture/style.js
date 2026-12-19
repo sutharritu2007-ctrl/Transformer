@@ -57,7 +57,7 @@ export function collectStyle(rec, cs, styles) {
     fs: round1(parseFloat(cs.fontSize) || 0),
     fw: parseInt(cs.fontWeight, 10) || 400,
     color: cs.color,
-    bg: cs.backgroundColor, // often transparent; effective background is a later concern
+    bg: cs.backgroundColor,
   };
 
   if (display.includes('flex')) {
@@ -66,10 +66,30 @@ export function collectStyle(rec, cs, styles) {
     entry.flow = 'grid';
   }
 
-  // Only the fact that a background image exists. The URL is never stored.
   if (cs.backgroundImage && cs.backgroundImage !== 'none') entry.bgImg = true;
 
   if (cs.borderRadius && cs.borderRadius !== '0px') entry.radius = cs.borderRadius;
+
+  // For positioned elements: z-index and opacity affect stacking/visibility
+  if (rec.pos) {
+    const zi = parseInt(cs.zIndex, 10);
+    if (Number.isFinite(zi) && zi !== 0) entry.z = zi;
+    const op = parseFloat(cs.opacity);
+    if (Number.isFinite(op) && op < 1) entry.op = round1(op);
+  }
+
+  // CSS custom properties on this element (design tokens), capped
+  const vars = {};
+  try {
+    for (let i = 0; i < cs.length; i++) {
+      const name = cs[i];
+      if (name.startsWith('--')) {
+        vars[name] = cs.getPropertyValue(name).trim();
+        if (Object.keys(vars).length >= 8) break; // cap per element
+      }
+    }
+  } catch (_) {}
+  if (Object.keys(vars).length) entry.vars = vars;
 
   rec.st = styles.intern(entry);
 }

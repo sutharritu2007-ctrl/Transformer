@@ -362,7 +362,6 @@ var TransformerInspector = (() => {
       fw: parseInt(cs.fontWeight, 10) || 400,
       color: cs.color,
       bg: cs.backgroundColor
-      // often transparent; effective background is a later concern
     };
     if (display.includes("flex")) {
       entry.flow = cs.flexDirection.startsWith("column") ? "column" : "row";
@@ -371,6 +370,24 @@ var TransformerInspector = (() => {
     }
     if (cs.backgroundImage && cs.backgroundImage !== "none") entry.bgImg = true;
     if (cs.borderRadius && cs.borderRadius !== "0px") entry.radius = cs.borderRadius;
+    if (rec.pos) {
+      const zi = parseInt(cs.zIndex, 10);
+      if (Number.isFinite(zi) && zi !== 0) entry.z = zi;
+      const op = parseFloat(cs.opacity);
+      if (Number.isFinite(op) && op < 1) entry.op = round1(op);
+    }
+    const vars = {};
+    try {
+      for (let i = 0; i < cs.length; i++) {
+        const name = cs[i];
+        if (name.startsWith("--")) {
+          vars[name] = cs.getPropertyValue(name).trim();
+          if (Object.keys(vars).length >= 8) break;
+        }
+      }
+    } catch (_) {
+    }
+    if (Object.keys(vars).length) entry.vars = vars;
     rec.st = styles.intern(entry);
   }
 
@@ -605,6 +622,15 @@ var TransformerInspector = (() => {
   }
 
   // Architecture/serialize.js
+  var REGION_KEYS = /* @__PURE__ */ new Set([
+    "id",
+    "role",
+    "kind",
+    "nodes",
+    "conf",
+    "ev",
+    "bg"
+  ]);
   function serializeNode(rec, children) {
     const n = { t: rec.tag };
     if (children.length > 0) n.c = children;
@@ -631,6 +657,13 @@ var TransformerInspector = (() => {
     return n;
   }
   var round12 = (n) => Math.round(n * 10) / 10;
+  function filterRegion(region) {
+    const filtered = {};
+    for (const key of REGION_KEYS) {
+      if (region[key] !== void 0) filtered[key] = region[key];
+    }
+    return filtered;
+  }
   function liftChildren(ids, byId, hops) {
     const out = [];
     for (const id of ids) {
@@ -655,12 +688,13 @@ var TransformerInspector = (() => {
     const timersMs = {};
     for (const [name, ms] of Object.entries(timers)) timersMs[name] = round12(ms);
     const normalizedInferred = inferred && typeof inferred === "object" ? inferred : { regions: [], groups: [] };
+    const regionsFiltered = (normalizedInferred.regions || []).map(filterRegion);
     const overview = normalizedInferred.overview || {
       pageSummary: {
-        regionCount: (normalizedInferred.regions || []).length,
+        regionCount: regionsFiltered.length,
         groupCount: (normalizedInferred.groups || []).length
       },
-      regions: (normalizedInferred.regions || []).slice(0, 8).map((r) => ({ id: r.id, role: r.role, kind: r.kind, conf: r.conf })),
+      regions: regionsFiltered.slice(0, 8).map((r) => ({ id: r.id, role: r.role, kind: r.kind, conf: r.conf, bg: r.bg })),
       groups: (normalizedInferred.groups || []).slice(0, 8).map((g) => ({ id: g.id, kind: g.kind, count: g.count, conf: g.conf, parent: g.parent }))
     };
     return {
@@ -680,7 +714,7 @@ var TransformerInspector = (() => {
       styles: styles.table,
       overview,
       inferred: {
-        regions: normalizedInferred.regions || [],
+        regions: regionsFiltered,
         groups: normalizedInferred.groups || []
       },
       diag: { stats, timersMs, styleCount: styles.size, bytes: 0, totalMs: 0 }
@@ -695,19 +729,48 @@ var TransformerInspector = (() => {
   var HIDDEN_SUBTREE_WARN_MIN = 20;
   function collectMeta(epoch) {
     const de = document.documentElement;
+    const rootStyle = getComputedStyle(de);
+    const cs = rootStyle.colorScheme;
+    const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
     return {
       host: location.hostname,
       title: (document.title || "").replace(/\s+/g, " ").trim().slice(0, 120),
-      dir: getComputedStyle(de).direction,
+      dir: rootStyle.direction,
       viewport: [window.innerWidth, window.innerHeight],
       scroll: [Math.round(window.scrollX), Math.round(window.scrollY)],
       docSize: [de.scrollWidth, de.scrollHeight],
-      epoch
+      epoch,
+      colorScheme: cs && cs !== "normal" ? cs : prefersDark ? "dark" : "light",
+      rootVars: collectRootVars(rootStyle)
     };
+  }
+  function collectRootVars(rootStyle) {
+    const vars = {};
+    try {
+      for (let i = 0; i < rootStyle.length; i++) {
+        const name = rootStyle[i];
+        if (name.startsWith("--")) {
+          vars[name] = rootStyle.getPropertyValue(name).trim();
+        }
+      }
+    } catch (_) {
+    }
+    return Object.keys(vars).length ? vars : void 0;
   }
   function areaOfBox(box) {
     if (!Array.isArray(box) || box.length < 4) return 0;
     return Math.max(0, box[2]) * Math.max(0, box[3]);
+  }
+  function computeEffectiveBg(el) {
+    let current = el;
+    while (current && current !== document) {
+      const bg = getComputedStyle(current).backgroundColor;
+      if (bg && bg !== "transparent" && bg !== "rgba(0, 0, 0, 0)") {
+        return bg;
+      }
+      current = current.parentElement;
+    }
+    return getComputedStyle(document.documentElement).backgroundColor || "#ffffff";
   }
   function overlaps(a, b) {
     if (!a || !b) return false;
@@ -874,14 +937,19 @@ var TransformerInspector = (() => {
         ev: [`role:${rec.role || rec.tag}`, `score:${score.toFixed(2)}`]
       });
     }
-    const regions = mergeCandidates(regionCandidates).filter((region) => region.conf >= 0.42).slice(0, 12).map((region) => ({
-      id: region.id,
-      role: region.role,
-      kind: region.kind,
-      nodes: region.nodes,
-      conf: region.conf,
-      ev: region.ev
-    }));
+    const regions = mergeCandidates(regionCandidates).filter((region) => region.conf >= 0.42).slice(0, 12).map((region) => {
+      const primaryNode = byId.get(region.nodes[0]);
+      const effectiveBg = primaryNode?.el ? computeEffectiveBg(primaryNode.el) : null;
+      return {
+        id: region.id,
+        role: region.role,
+        kind: region.kind,
+        nodes: region.nodes,
+        conf: region.conf,
+        ev: region.ev,
+        bg: effectiveBg
+      };
+    });
     const groups = [];
     const groupParents = /* @__PURE__ */ new Set();
     for (const rec of visible) {
