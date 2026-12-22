@@ -172,6 +172,105 @@ describe('Transform Plan Schema Validation', () => {
       assert.ok(result.errors.some(e => e.includes('attrs" must be a non-empty array')));
     });
 
+    it('rejects removeAttr with object attrs', () => {
+      const plan = createEmptyPlan('Test');
+      plan.operations = [{
+        op: OPERATION_TYPES.REMOVE_ATTR,
+        target: 'e12',
+        attrs: { 'aria-hidden': 'true' }
+      }];
+      const result = validatePlan(plan);
+      assert.strictEqual(result.valid, false);
+      assert.ok(result.errors.some(e => e.includes('attrs" must be a non-empty array')));
+    });
+
+    it('rejects removeAttr with empty array', () => {
+      const plan = createEmptyPlan('Test');
+      plan.operations = [{
+        op: OPERATION_TYPES.REMOVE_ATTR,
+        target: 'e12',
+        attrs: []
+      }];
+      const result = validatePlan(plan);
+      assert.strictEqual(result.valid, false);
+      assert.ok(result.errors.some(e => e.includes('attrs" must be a non-empty array')));
+    });
+
+    it('rejects removeAttr with non-string or disallowed attribute names', () => {
+      const plan = createEmptyPlan('Test');
+      plan.operations = [{
+        op: OPERATION_TYPES.REMOVE_ATTR,
+        target: 'e12',
+        attrs: [123, 'onclick']
+      }];
+      const result = validatePlan(plan);
+      assert.strictEqual(result.valid, false);
+      assert.ok(result.errors.some(e => e.includes('attribute names must be strings')));
+      assert.ok(result.errors.some(e => e.includes('disallowed attribute "onclick"')));
+    });
+
+    it('rejects setAttr with array attrs', () => {
+      const plan = createEmptyPlan('Test');
+      plan.operations = [{
+        op: OPERATION_TYPES.SET_ATTR,
+        target: 'e12',
+        attrs: ['aria-label']
+      }];
+      const result = validatePlan(plan);
+      assert.strictEqual(result.valid, false);
+      assert.ok(result.errors.some(e => e.includes('attrs" must be an object')));
+    });
+
+    it('rejects setAttr with empty attrs object', () => {
+      const plan = createEmptyPlan('Test');
+      plan.operations = [{
+        op: OPERATION_TYPES.SET_ATTR,
+        target: 'e12',
+        attrs: {}
+      }];
+      const result = validatePlan(plan);
+      assert.strictEqual(result.valid, false);
+      assert.ok(result.errors.some(e => e.includes('at least one attribute')));
+    });
+
+    it('rejects array values where plain objects are required', () => {
+      assert.strictEqual(validatePlan([]).valid, false);
+
+      const arrayGlobal = createEmptyPlan('Test');
+      arrayGlobal.global = [];
+      assert.strictEqual(validatePlan(arrayGlobal).valid, false);
+
+      const arrayVars = createEmptyPlan('Test');
+      arrayVars.global = { cssVariables: [] };
+      assert.strictEqual(validatePlan(arrayVars).valid, false);
+
+      const arrayOp = createEmptyPlan('Test');
+      arrayOp.operations = [[]];
+      assert.strictEqual(validatePlan(arrayOp).valid, false);
+
+      const arraySet = createEmptyPlan('Test');
+      arraySet.operations = [{ op: OPERATION_TYPES.STYLE, target: 'e1', set: [] }];
+      assert.strictEqual(validatePlan(arraySet).valid, false);
+    });
+
+    it('rejects malformed global CSS variable names including bare --', () => {
+      for (const badName of ['--', '--bad;name', '--with space', 'no-prefix']) {
+        const plan = createEmptyPlan('Test');
+        plan.global = { cssVariables: { [badName]: '#111827' } };
+        const result = validatePlan(plan);
+        assert.strictEqual(result.valid, false, `Should reject CSS variable name "${badName}"`);
+      }
+    });
+
+    it('rejects dangerous or empty global CSS variable values', () => {
+      for (const badValue of ['expression(alert(1))', 'url(javascript:alert(1))', '\\65xpression(alert(1))', 'onclick=alert(1)', '   ']) {
+        const plan = createEmptyPlan('Test');
+        plan.global = { cssVariables: { '--bg': badValue } };
+        const result = validatePlan(plan);
+        assert.strictEqual(result.valid, false, `Should reject CSS variable value "${badValue}"`);
+      }
+    });
+
     it('rejects operation with invalid target ID format', () => {
       const plan = createEmptyPlan('Test');
       plan.operations = [{
@@ -355,6 +454,18 @@ describe('Transform Plan Schema Validation', () => {
       const opSchema = PLAN_JSON_SCHEMA.properties.operations.items.properties.op;
       assert.deepStrictEqual(opSchema.enum, Object.values(OPERATION_TYPES));
     });
+
+    it('supports both setAttr object and removeAttr string array for attrs', () => {
+      const attrsSchema = PLAN_JSON_SCHEMA.properties.operations.items.properties.attrs;
+      assert.ok(Array.isArray(attrsSchema.anyOf));
+      const objectBranch = attrsSchema.anyOf.find(b => b.type === 'object');
+      const arrayBranch = attrsSchema.anyOf.find(b => b.type === 'array');
+      assert.ok(objectBranch, 'expected object branch for setAttr');
+      assert.deepStrictEqual(objectBranch.additionalProperties, { type: 'string' });
+      assert.ok(arrayBranch, 'expected array branch for removeAttr');
+      assert.deepStrictEqual(arrayBranch.items, { type: 'string' });
+      assert.strictEqual(arrayBranch.minItems, 1);
+    });
   });
 
   describe('toGeminiSchema()', () => {
@@ -448,6 +559,19 @@ describe('Transform Plan Schema Validation', () => {
       const geminiSchema = toGeminiSchema();
       const setSchema = geminiSchema.properties.operations.items.properties.set;
       assert.strictEqual(setSchema.minProperties, 1);
+    });
+
+    it('preserves setAttr object and removeAttr array branches in Gemini attrs schema', () => {
+      const geminiSchema = toGeminiSchema();
+      const attrsSchema = geminiSchema.properties.operations.items.properties.attrs;
+      assert.ok(Array.isArray(attrsSchema.anyOf));
+      const objectBranch = attrsSchema.anyOf.find(b => b.type === 'object');
+      const arrayBranch = attrsSchema.anyOf.find(b => b.type === 'array');
+      assert.ok(objectBranch);
+      assert.ok(!('additionalProperties' in objectBranch));
+      assert.ok(arrayBranch);
+      assert.deepStrictEqual(arrayBranch.items, { type: 'string' });
+      assert.strictEqual(arrayBranch.minItems, 1);
     });
 
     it('canonical schema unchanged after conversion', () => {

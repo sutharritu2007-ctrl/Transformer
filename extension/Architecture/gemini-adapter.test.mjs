@@ -7,7 +7,7 @@ import { describe, it, mock } from 'node:test';
 import assert from 'node:assert';
 import { AIProviderError, AI_PROVIDER_CONFIG } from './ai-provider.js';
 import { validatePlan } from './transform-plan.js';
-import { GeminiAdapter, createGeminiAdapter, GEMINI_CONFIG } from './gemini-adapter.js';
+import { GeminiAdapter, createGeminiAdapter, GEMINI_CONFIG, maybeTruncateBlueprint } from './gemini-adapter.js';
 import { PLAN_JSON_SCHEMA } from './transform-plan.js';
 
 describe('Gemini Adapter Response Parsing', () => {
@@ -801,6 +801,195 @@ describe('Gemini Adapter Retry Logic and Timeout Handling', () => {
     });
   });
 
+});
+
+describe('Gemini Adapter Blueprint Truncation', () => {
+  function buildLargeInspectorBlueprint(fillerCount = 60) {
+    const nodes = {
+      e1: { t: 'body', c: ['e2', 'e3', 'e4', 'e5'], bx: [0, 0, 1440, 2000], st: 's1' },
+      e2: { t: 'header', r: 'banner', c: [], bx: [0, 0, 1440, 64], pos: 'sticky', st: 's1' },
+      e3: { t: 'main', r: 'main', c: ['e10', 'e20'], bx: [0, 64, 1440, 1600], st: 's1' },
+      e4: { t: 'footer', r: 'contentinfo', c: [], bx: [0, 1664, 1440, 100], st: 's1' },
+      e5: { t: 'div', c: [], bx: [0, 1764, 1440, 200], st: 's1' },
+      e10: { t: 'section', c: ['e11', 'e12', 'e13'], bx: [0, 100, 1200, 400], st: 's1' },
+      e11: { t: 'article', r: 'article', tx: 'Card 1', tl: 6, bx: [0, 100, 300, 200], st: 's1' },
+      e12: { t: 'article', r: 'article', tx: 'Card 2', tl: 6, bx: [320, 100, 300, 200], st: 's1' },
+      e13: { t: 'article', r: 'article', tx: 'Card 3', tl: 6, bx: [640, 100, 300, 200], st: 's1' },
+      e20: { t: 'ul', c: ['e21', 'e22'], bx: [0, 520, 1200, 300], st: 's1' },
+      e21: { t: 'li', tx: 'Row 1', tl: 5, bx: [0, 520, 400, 40], st: 's1' },
+      e22: { t: 'li', tx: 'Row 2', tl: 5, bx: [0, 560, 400, 40], st: 's1' },
+    };
+
+    for (let i = 0; i < fillerCount; i++) {
+      const id = `e${100 + i}`;
+      nodes[id] = { t: 'div', tx: `Filler node ${i} with extra text to exceed budget`, tl: 44, bx: [0, 0, 100, 20], st: 's1' };
+      nodes.e5.c.push(id);
+    }
+
+    return {
+      v: '0.1',
+      meta: { host: 'shop.example.com', title: 'Shop', dir: 'ltr', viewport: [1440, 900], scroll: [0, 0], docSize: [1440, 2000], epoch: 2, colorScheme: 'light' },
+      limits: { maxNodes: 1500, maxDepth: 60, maxMs: 250, nodesVisited: Object.keys(nodes).length, nodesKept: Object.keys(nodes).length, totalElements: Object.keys(nodes).length },
+      warnings: [],
+      root: 'e1',
+      nodes,
+      styles: {
+        s1: { display: 'block', font: 'Inter', fs: 16, fw: 400, color: '#000', bg: '#fff' },
+      },
+      overview: { pageSummary: { regionCount: 3, groupCount: 2 }, regions: [], groups: [] },
+      inferred: {
+        regions: [
+          { id: 'r1', role: 'banner', kind: 'banner', nodes: ['e2'], conf: 0.9, ev: ['role:banner'], bg: '#fff' },
+          { id: 'r2', role: 'main', kind: 'main', nodes: ['e3'], conf: 0.95, ev: ['role:main'], bg: '#fff' },
+          { id: 'r3', role: 'contentinfo', kind: 'contentinfo', nodes: ['e4'], conf: 0.85, ev: ['role:contentinfo'], bg: '#fff' },
+        ],
+        groups: [
+          { id: 'g1', kind: 'card-list', parent: 'e10', members: ['e11', 'e12', 'e13'], count: 3, conf: 0.88, ev: ['parent:e10'] },
+          { id: 'g2', kind: 'repeated-group', parent: 'e20', members: ['e21', 'e22'], count: 2, conf: 0.82, ev: ['parent:e20'] },
+        ],
+      },
+    };
+  }
+
+  it('returns blueprint untouched when within token budget', () => {
+    const bp = buildLargeInspectorBlueprint(2);
+    const result = maybeTruncateBlueprint(bp, 100000);
+    assert.strictEqual(result, bp);
+  });
+
+  it('preserves Inspector v0.1 region.nodes and group.parent/group.members instead of taking first N nodes', () => {
+    // Place filler BEFORE important nodes to prove priority selection is not first-N
+    const nodes = { e1: { t: 'body', c: [] } };
+    for (let i = 2; i <= 50; i++) {
+      const id = `e${i}`;
+      nodes[id] = { t: 'div', tx: `Filler padding content number ${i}`, tl: 34 };
+      nodes.e1.c.push(id);
+    }
+    nodes.e200 = { t: 'footer', r: 'contentinfo' };
+    nodes.e201 = { t: 'section', c: ['e202', 'e203', 'e204'] };
+    nodes.e202 = { t: 'article', tx: 'Item A', tl: 6 };
+    nodes.e203 = { t: 'article', tx: 'Item B', tl: 6 };
+    nodes.e204 = { t: 'article', tx: 'Item C', tl: 6 };
+    nodes.e1.c.push('e200', 'e201');
+
+    const bp = {
+      v: '0.1',
+      meta: { host: 'example.com', epoch: 1 },
+      root: 'e1',
+      nodes,
+      styles: {},
+      inferred: {
+        regions: [{ id: 'r1', role: 'contentinfo', kind: 'contentinfo', nodes: ['e200'], conf: 0.9, ev: [] }],
+        groups: [{ id: 'g1', kind: 'card-list', parent: 'e201', members: ['e202', 'e203', 'e204'], count: 3, conf: 0.9, ev: [] }],
+      },
+    };
+
+    const truncated = maybeTruncateBlueprint(bp, 500); // maxNodes = 10
+    assert.strictEqual(truncated.limits.truncated, true);
+    assert.ok(truncated.limits.nodesKept <= 10);
+    assert.ok(truncated.nodes.e1, 'root should be preserved');
+    assert.ok(truncated.nodes.e200, 'region.nodes entry should be preserved');
+    assert.ok(truncated.nodes.e201, 'group.parent should be preserved');
+    assert.ok(truncated.nodes.e202, 'group member should be preserved');
+    assert.ok(truncated.nodes.e203, 'group member should be preserved');
+    assert.ok(truncated.nodes.e204, 'group member should be preserved');
+    assert.strictEqual(truncated.inferred.regions.length, 1);
+    assert.strictEqual(truncated.inferred.groups.length, 1);
+  });
+
+  it('keeps every repeated group represented under a tight budget and strictly honors maxNodes', () => {
+    const bp = buildLargeInspectorBlueprint(40);
+    const truncated = maybeTruncateBlueprint(bp, 400); // maxNodes = 8
+
+    assert.strictEqual(truncated.limits.truncated, true);
+    assert.strictEqual(Object.keys(truncated.nodes).length, 8);
+    assert.strictEqual(truncated.limits.nodesKept, 8);
+    // Root + 3 regions + 2 group parents + 2 first group members = 8
+    assert.ok(truncated.nodes.e1);
+    assert.ok(truncated.nodes.e2);
+    assert.ok(truncated.nodes.e3);
+    assert.ok(truncated.nodes.e4);
+    assert.ok(truncated.nodes.e10);
+    assert.ok(truncated.nodes.e11);
+    assert.ok(truncated.nodes.e20);
+    assert.ok(truncated.nodes.e21);
+    // No dangling child references or dropped group member IDs
+    for (const node of Object.values(truncated.nodes)) {
+      if (node.c) {
+        for (const childId of node.c) {
+          assert.ok(truncated.nodes[childId], `dangling child reference ${childId}`);
+        }
+      }
+    }
+    assert.deepStrictEqual(truncated.inferred.groups[0].members, ['e11']);
+    assert.strictEqual(truncated.inferred.groups[0].count, 3);
+    assert.deepStrictEqual(truncated.inferred.groups[1].members, ['e21']);
+  });
+
+  it('enforces bounded ancestor depth (5 levels) without Set-mutation runaway and handles cycles', () => {
+    // Deep chain: e1 -> e2 -> ... -> e15 (leaf e15 is interactive)
+    const nodes = {};
+    for (let i = 1; i <= 15; i++) {
+      nodes[`e${i}`] = {
+        t: 'div',
+        c: i < 15 ? [`e${i + 1}`] : [],
+        tx: 'Deep chain padding node text to exceed small token budget',
+        ...(i === 15 ? { ik: 'button' } : {}),
+      };
+    }
+    // Add cycle e1 -> e1 to ensure no infinite loop
+    nodes.e1.c.push('e1');
+    // Add extra unrelated fillers so budget exceeds totalNodes (maxNodes = 12)
+    for (let i = 100; i < 130; i++) {
+      nodes[`e${i}`] = { t: 'div', tx: 'Filler node text padding for budget test' };
+    }
+
+    const bp = { v: '0.1', meta: { host: 'example.com', epoch: 1 }, root: 'e1', nodes, styles: {}, inferred: { regions: [], groups: [] } };
+    const truncated = maybeTruncateBlueprint(bp, 600); // maxNodes = 12
+
+    assert.strictEqual(truncated.limits.truncated, true);
+    // 5 ancestors above e15 are e14, e13, e12, e11, e10 (plus root e1 and e15 = 7 primary+ancestors; remaining 5 filled deterministically)
+    for (const id of ['e1', 'e10', 'e11', 'e12', 'e13', 'e14', 'e15']) {
+      assert.ok(truncated.nodes[id], `expected ${id} to be preserved`);
+    }
+    // structural count should be strictly bounded by 5 (never walking e9..e2 via mutated Set)
+    assert.strictEqual(truncated.limits.preserved.structural, 5);
+  });
+
+  it('is deterministic and does not mutate the original blueprint', () => {
+    const bp = buildLargeInspectorBlueprint(40);
+    const snapshot = JSON.stringify(bp);
+
+    const run1 = maybeTruncateBlueprint(bp, 600);
+    const run2 = maybeTruncateBlueprint(bp, 600);
+
+    assert.deepStrictEqual(run1, run2);
+    assert.strictEqual(JSON.stringify(bp), snapshot, 'original full blueprint must remain completely unmutated');
+  });
+
+  it('handles missing optional fields gracefully during truncation', () => {
+    const nodes = {};
+    for (let i = 1; i <= 30; i++) {
+      nodes[`e${i}`] = { t: 'div', tx: 'Minimal node text padding to force truncation behavior' };
+    }
+    const minimalBp = { nodes }; // no root, meta, limits, styles, inferred
+
+    const truncated = maybeTruncateBlueprint(minimalBp, 300); // maxNodes = 6
+    assert.strictEqual(truncated.limits.truncated, true);
+    assert.strictEqual(Object.keys(truncated.nodes).length, 6);
+    assert.strictEqual(truncated.limits.totalElements, 30);
+    assert.strictEqual(truncated.limits.preserved.regions, 0);
+    assert.strictEqual(truncated.limits.preserved.groups, 0);
+  });
+
+  it('handles maxTokens yielding maxNodes = 0 without overflowing budget', () => {
+    const bp = buildLargeInspectorBlueprint(10);
+    const truncated = maybeTruncateBlueprint(bp, 10); // maxNodes = 0
+    assert.strictEqual(truncated.limits.truncated, true);
+    assert.strictEqual(Object.keys(truncated.nodes).length, 0);
+    assert.strictEqual(truncated.limits.nodesKept, 0);
+    assert.strictEqual(truncated.root, null);
+  });
 });
 
 console.log('All gemini-adapter tests passed');

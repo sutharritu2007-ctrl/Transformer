@@ -60,16 +60,34 @@ function sanitizeBlueprintForAI(blueprint) {
   return plannerView;
 }
 
+const INTERACTIVE_ROLES = new Set([
+  'button', 'link', 'textbox', 'searchbox', 'combobox',
+  'checkbox', 'radio', 'menuitem', 'tab',
+]);
+
+const MAX_TRUNCATION_ANCESTOR_DEPTH = 5;
+
+function hasOwn(obj, key) {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
 /**
  * Truncates blueprint if it exceeds token budget.
- * Preserves: regions, groups, their exemplars/members, interactive elements,
- * structural chains (parents of important nodes), and overview/meta.
+ * Preserves (in deterministic priority order, strictly bounded by maxNodes):
+ * root, landmark region nodes (`region.nodes`), repeated group parents &
+ * representative members (`group.parent`, `group.members`), headings,
+ * interactive elements, CSS-variable nodes, and bounded ancestor chains.
+ * Does NOT mutate the input blueprint; caller retains the full blueprint for compilation.
  * Rough heuristic: 1 token ≈ 4 chars for JSON.
  * @param {object} blueprint
  * @param {number} maxTokens - Approximate token budget.
- * @returns {object} Possibly truncated blueprint.
+ * @returns {object} Original blueprint (if within budget) or a new truncated copy.
  */
-function maybeTruncateBlueprint(blueprint, maxTokens = 100000) {
+export function maybeTruncateBlueprint(blueprint, maxTokens = 100000) {
+  if (!blueprint || typeof blueprint !== 'object') {
+    return blueprint;
+  }
+
   const json = JSON.stringify(blueprint);
   const estimatedTokens = json.length / 4;
 
@@ -77,125 +95,202 @@ function maybeTruncateBlueprint(blueprint, maxTokens = 100000) {
     return blueprint;
   }
 
-  const nodes = blueprint.nodes || {};
+  const nodes = (blueprint.nodes && typeof blueprint.nodes === 'object' && !Array.isArray(blueprint.nodes))
+    ? blueprint.nodes
+    : {};
   const nodeEntries = Object.entries(nodes);
   const totalNodes = nodeEntries.length;
 
   // Calculate max nodes we can afford (~200 chars per node average)
-  const maxNodes = Math.floor(maxTokens * 4 / 200);
+  const maxNodes = Math.max(0, Math.floor(maxTokens * 4 / 200));
 
   if (totalNodes <= maxNodes) {
     return blueprint;
   }
 
-  // --- Collect important node IDs to preserve ---
-  const importantNodeIds = new Set();
+  const keptIds = new Set();
+  const addIfAllowed = (id) => {
+    if (keptIds.size >= maxNodes) return false;
+    if (typeof id !== 'string' || !hasOwn(nodes, id)) return false;
+    const node = nodes[id];
+    if (!node || typeof node !== 'object' || Array.isArray(node)) return false;
+    if (keptIds.has(id)) return false;
+    keptIds.add(id);
+    return true;
+  };
 
-  // 1. Preserve all region root nodes (landmarks)
-  const regions = blueprint.inferred?.regions || [];
+  // 1. Preserve root node
+  if (blueprint.root) {
+    addIfAllowed(blueprint.root);
+  }
+
+  // 2. Preserve landmark region nodes (Inspector v0.1 uses `region.nodes`)
+  const regions = Array.isArray(blueprint.inferred?.regions) ? blueprint.inferred.regions : [];
   for (const region of regions) {
-    if (region.rootId) importantNodeIds.add(region.rootId);
-    // Also preserve region member IDs
-    if (region.memberIds) {
-      for (const id of region.memberIds) importantNodeIds.add(id);
+    if (!region || !Array.isArray(region.nodes)) continue;
+    for (const id of region.nodes) {
+      addIfAllowed(id);
     }
   }
 
-  // 2. Preserve group exemplars and their members
-  const groups = blueprint.inferred?.groups || [];
+  // 3. Preserve repeated groups (Inspector v0.1 uses `group.parent` and `group.members`)
+  // Pass A: parent + first representative member for each group so every group stays represented
+  const groups = Array.isArray(blueprint.inferred?.groups) ? blueprint.inferred.groups : [];
   for (const group of groups) {
-    if (group.exemplarId) importantNodeIds.add(group.exemplarId);
-    if (group.memberIds) {
-      for (const id of group.memberIds) importantNodeIds.add(id);
+    if (!group || typeof group !== 'object') continue;
+    if (group.parent) addIfAllowed(group.parent);
+    if (Array.isArray(group.members) && group.members.length > 0) {
+      addIfAllowed(group.members[0]);
+    }
+  }
+  // Pass B: remaining members in deterministic order
+  for (const group of groups) {
+    if (!group || !Array.isArray(group.members)) continue;
+    for (let i = 1; i < group.members.length; i++) {
+      addIfAllowed(group.members[i]);
     }
   }
 
-  // 3. Preserve interactive elements (buttons, links, inputs, etc.)
+  // 4. Preserve heading elements (for semantic structure)
   for (const [id, node] of nodeEntries) {
-    if (node.ik || node.r === 'button' || node.r === 'link' || node.r === 'textbox' || node.r === 'searchbox' || node.r === 'combobox' || node.r === 'checkbox' || node.r === 'radio' || node.r === 'menuitem' || node.r === 'tab') {
-      importantNodeIds.add(id);
+    if (node && node.lv >= 1 && node.lv <= 6) {
+      addIfAllowed(id);
     }
   }
 
-  // 4. Preserve structural chains: parents of important nodes up to root
-  // This ensures regions/groups have their structural context
-  const parentMap = new Map();
+  // 5. Preserve interactive elements (buttons, links, inputs, etc.)
   for (const [id, node] of nodeEntries) {
-    if (node.c) {
-      for (const childId of node.c) {
-        parentMap.set(childId, id);
-      }
-    }
-  }
-  // Walk up parents for each important node (limit depth to avoid full tree)
-  for (const id of importantNodeIds) {
-    let current = id;
-    let depth = 0;
-    while (current && depth < 5) { // Max 5 levels up
-      const parent = parentMap.get(current);
-      if (!parent) break;
-      importantNodeIds.add(parent);
-      current = parent;
-      depth++;
-    }
-  }
-
-  // 5. Preserve heading elements (for semantic structure)
-  for (const [id, node] of nodeEntries) {
-    if (node.lv && node.lv >= 1 && node.lv <= 6) {
-      importantNodeIds.add(id);
+    if (node && (node.ik || INTERACTIVE_ROLES.has(node.r))) {
+      addIfAllowed(id);
     }
   }
 
   // 6. Preserve nodes with CSS variables or custom properties (theming targets)
+  const styles = (blueprint.styles && typeof blueprint.styles === 'object') ? blueprint.styles : {};
   for (const [id, node] of nodeEntries) {
-    if (node.st) {
-      // Check if this style entry has CSS vars
-      const style = blueprint.styles?.[node.st];
-      if (style && style.vars && Object.keys(style.vars).length > 0) {
-        importantNodeIds.add(id);
+    if (node && node.st && hasOwn(styles, node.st)) {
+      const style = styles[node.st];
+      if (style && style.vars && typeof style.vars === 'object' && Object.keys(style.vars).length > 0) {
+        addIfAllowed(id);
       }
     }
   }
 
-  // --- Build truncated nodes object ---
-  // Start with important nodes
-  const keptEntries = [];
-  const importantNodesObj = {};
+  // 7. Preserve bounded ancestor chains without mutating the seed list during iteration
+  const parentMap = new Map();
+  for (const [id, node] of nodeEntries) {
+    if (node && Array.isArray(node.c)) {
+      for (const childId of node.c) {
+        if (typeof childId === 'string' && !parentMap.has(childId)) {
+          parentMap.set(childId, id);
+        }
+      }
+    }
+  }
 
-  for (const id of importantNodeIds) {
-    const node = nodes[id];
-    if (node) {
-      importantNodesObj[id] = node;
+  const seedIds = [...keptIds];
+  const ancestorIds = new Set();
+  for (const seedId of seedIds) {
+    let current = seedId;
+    for (let depth = 0; depth < MAX_TRUNCATION_ANCESTOR_DEPTH; depth++) {
+      const parent = parentMap.get(current);
+      if (!parent || parent === current || keptIds.has(parent) || ancestorIds.has(parent)) {
+        break;
+      }
+      ancestorIds.add(parent);
+      current = parent;
+    }
+  }
+
+  let structuralCount = 0;
+  for (const ancestorId of ancestorIds) {
+    if (addIfAllowed(ancestorId)) {
+      structuralCount++;
+    }
+  }
+
+  // 8. Fill remaining budget with nodes in original document order
+  if (keptIds.size < maxNodes) {
+    for (const [id] of nodeEntries) {
+      addIfAllowed(id);
+      if (keptIds.size >= maxNodes) break;
+    }
+  }
+
+  // Build deterministic truncated nodes map (without mutating original node objects)
+  const keptEntries = [];
+  for (const [id, node] of nodeEntries) {
+    if (!keptIds.has(id)) continue;
+    if (node && Array.isArray(node.c)) {
+      const filteredChildren = node.c.filter(childId => keptIds.has(childId));
+      keptEntries.push([
+        id,
+        filteredChildren.length === node.c.length ? node : { ...node, c: filteredChildren },
+      ]);
+    } else {
       keptEntries.push([id, node]);
     }
   }
 
-  // If we still have budget, fill with remaining nodes in document order (by ID)
-  const remainingBudget = maxNodes - keptEntries.length;
-  if (remainingBudget > 0) {
-    for (const [id, node] of nodeEntries) {
-      if (!importantNodeIds.has(id)) {
-        keptEntries.push([id, node]);
-        if (keptEntries.length >= maxNodes) break;
+  // Rebuild inferred references to point only at kept nodes (without mutating original)
+  let truncatedInferred = blueprint.inferred;
+  if (blueprint.inferred && typeof blueprint.inferred === 'object') {
+    const keptRegions = [];
+    for (const region of regions) {
+      if (!region || !Array.isArray(region.nodes)) continue;
+      const keptRegionNodes = region.nodes.filter(id => keptIds.has(id));
+      if (keptRegionNodes.length > 0) {
+        keptRegions.push({ ...region, nodes: keptRegionNodes });
       }
     }
+
+    const keptGroups = [];
+    for (const group of groups) {
+      if (!group || typeof group !== 'object') continue;
+      const hasKeptParent = Boolean(group.parent && keptIds.has(group.parent));
+      const keptMembers = Array.isArray(group.members)
+        ? group.members.filter(id => keptIds.has(id))
+        : [];
+      if (hasKeptParent || keptMembers.length > 0) {
+        const nextGroup = { ...group, members: keptMembers };
+        if (!hasKeptParent) {
+          delete nextGroup.parent;
+        }
+        keptGroups.push(nextGroup);
+      }
+    }
+
+    truncatedInferred = {
+      ...blueprint.inferred,
+      regions: keptRegions,
+      groups: keptGroups,
+    };
   }
 
-  const truncated = { ...blueprint };
-  truncated.nodes = Object.fromEntries(keptEntries);
-  truncated.limits = {
-    ...blueprint.limits,
-    nodesKept: keptEntries.length,
-    totalElements: totalNodes,
-    truncated: true,
-    preserved: {
-      regions: regions.length,
-      groups: groups.length,
-      interactive: [...importantNodeIds].filter(id => nodes[id]?.ik).length,
-      structural: keptEntries.length - importantNodeIds.size,
+  const preservedRegions = Array.isArray(truncatedInferred?.regions) ? truncatedInferred.regions.length : 0;
+  const preservedGroups = Array.isArray(truncatedInferred?.groups) ? truncatedInferred.groups.length : 0;
+
+  const truncated = {
+    ...blueprint,
+    nodes: Object.fromEntries(keptEntries),
+    inferred: truncatedInferred,
+    limits: {
+      ...(blueprint.limits && typeof blueprint.limits === 'object' ? blueprint.limits : {}),
+      nodesKept: keptEntries.length,
+      totalElements: totalNodes,
+      truncated: true,
+      preserved: {
+        regions: preservedRegions,
+        groups: preservedGroups,
+        interactive: keptEntries.filter(([, node]) => Boolean(node?.ik)).length,
+        structural: structuralCount,
+      },
     },
   };
+
+  if (blueprint.root && !keptIds.has(blueprint.root)) {
+    truncated.root = null;
+  }
 
   return truncated;
 }

@@ -86,8 +86,10 @@ export const ALLOWED_STYLE_PROPERTIES = new Set([
   'scrollBehavior', 'scrollSnapType', 'scrollSnapAlign',
   'scrollPadding', 'scrollMargin',
 
-  // CSS Custom Properties (variables) - applied via style.setProperty
-  // These are handled specially in the engine
+  // CSS Custom Properties (variables):
+  //   - Inline --* properties in operation.set are DEFERRED to V2 (not in this allowlist).
+  //   - V1 supports global.cssVariables for defining variables.
+  //   - Standard properties can reference variables via var(--name).
 ]);
 
 /** Allowlisted attributes for setAttr/removeAttr operations. */
@@ -108,13 +110,86 @@ export const OPERATION_TYPES = Object.freeze({
   REMOVE_ATTR: 'removeAttr',
 });
 
+/** Allowed values for plan.global.colorScheme. */
+export const ALLOWED_COLOR_SCHEMES = new Set(['light', 'dark', 'light dark', 'auto']);
+
+/** Allowed CSS custom property name format (for V1 global.cssVariables). */
+export const CSS_VARIABLE_NAME_REGEX = /^--[a-zA-Z0-9_-]+$/;
+
+/** Check whether a value is a non-null, non-array plain object. */
+export function isPlainObject(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Decode CSS hexadecimal escapes in a string.
+ * CSS escapes: \XXXXX (1-6 hex digits, optional whitespace terminator) or \<char>.
+ * The whitespace terminator is consumed but NOT part of the decoded output (per CSS spec).
+ * This is a minimal decoder for security pattern detection, not a full CSS parser.
+ * @param {string} str - Input string potentially containing CSS escapes
+ * @returns {string} String with CSS hex escapes decoded
+ */
+export function decodeCssEscapes(str) {
+  return str.replace(/\\([0-9a-fA-F]{1,6})\s?/g, (match, hex) => {
+    const codePoint = parseInt(hex, 16);
+    if (codePoint > 0x10FFFF || (codePoint >= 0xD800 && codePoint <= 0xDFFF)) {
+      return match;
+    }
+    return String.fromCodePoint(codePoint);
+  }).replace(/\\([^0-9a-fA-F])/g, (match, char) => {
+    return char;
+  });
+}
+
+/**
+ * Validate and normalize a CSS value (shared by plan validator and compiler).
+ * Rejects dangerous patterns (expression(), javascript: URLs, event handlers)
+ * with basic CSS escape decoding. Not a full CSS parser; defense-in-depth only.
+ * @param {string} prop - CSS property name
+ * @param {string} value - CSS value
+ * @returns {{valid: boolean, normalized: string, warning?: string}} Validation result
+ */
+export function validateCssValue(prop, value) {
+  if (typeof value !== 'string') {
+    return { valid: false, normalized: '', warning: 'CSS value must be a string' };
+  }
+
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    return { valid: false, normalized: '', warning: 'CSS value cannot be empty' };
+  }
+
+  const decodedForCheck = decodeCssEscapes(trimmed);
+  const lowerValue = decodedForCheck.toLowerCase();
+
+  if (lowerValue.includes('expression(')) {
+    return { valid: false, normalized: '', warning: 'CSS expression() is deprecated and unsafe' };
+  }
+  if (lowerValue.includes('javascript:')) {
+    return { valid: false, normalized: '', warning: 'javascript: URLs in CSS values are prohibited' };
+  }
+  if (lowerValue.includes('onload=') || lowerValue.includes('onerror=') || lowerValue.includes('onclick=')) {
+    return { valid: false, normalized: '', warning: 'Event handlers in CSS values are prohibited' };
+  }
+
+  if (trimmed.length > 2000) {
+    return { valid: false, normalized: '', warning: 'CSS value exceeds maximum length (2000 chars)' };
+  }
+
+  return {
+    valid: true,
+    normalized: trimmed,
+    warning: undefined
+  };
+}
+
 /** Validates a transformation plan against the schema.
  *  @param {object} plan - The plan to validate.
  *  @returns {{ valid: boolean, errors: string[] }} */
 export function validatePlan(plan) {
   const errors = [];
 
-  if (!plan || typeof plan !== 'object') {
+  if (!isPlainObject(plan)) {
     return { valid: false, errors: ['Plan must be an object'] };
   }
 
@@ -130,23 +205,32 @@ export function validatePlan(plan) {
 
   // Global (optional)
   if (plan.global !== undefined) {
-    if (typeof plan.global !== 'object' || plan.global === null) {
+    if (!isPlainObject(plan.global)) {
       errors.push('"global" must be an object');
     } else {
       if (plan.global.colorScheme !== undefined &&
-          !['light', 'dark', 'light dark', 'auto'].includes(plan.global.colorScheme)) {
+          (typeof plan.global.colorScheme !== 'string' || !ALLOWED_COLOR_SCHEMES.has(plan.global.colorScheme))) {
         errors.push('Invalid colorScheme value');
       }
       if (plan.global.cssVariables !== undefined) {
-        if (typeof plan.global.cssVariables !== 'object' || plan.global.cssVariables === null) {
+        if (!isPlainObject(plan.global.cssVariables)) {
           errors.push('"global.cssVariables" must be an object');
         } else {
           for (const [key, value] of Object.entries(plan.global.cssVariables)) {
-            if (!key.startsWith('--')) {
-              errors.push(`CSS variable name must start with "--": ${key}`);
+            if (!CSS_VARIABLE_NAME_REGEX.test(key)) {
+              errors.push(
+                key.startsWith('--')
+                  ? `Invalid CSS custom property name "${key}"`
+                  : `CSS variable name must start with "--": ${key}`
+              );
             }
             if (typeof value !== 'string') {
               errors.push(`CSS variable value must be string: ${key}`);
+            } else {
+              const valueResult = validateCssValue(key, value);
+              if (!valueResult.valid) {
+                errors.push(`Invalid value for CSS variable "${key}": ${valueResult.warning}`);
+              }
             }
           }
         }
@@ -162,7 +246,7 @@ export function validatePlan(plan) {
       const op = plan.operations[i];
       const prefix = `operations[${i}]`;
 
-      if (!op || typeof op !== 'object') {
+      if (!isPlainObject(op)) {
         errors.push(`${prefix}: must be an object`);
         continue;
       }
@@ -181,7 +265,7 @@ export function validatePlan(plan) {
       // Per-operation validation
       switch (op.op) {
         case OPERATION_TYPES.STYLE:
-          if (!op.set || typeof op.set !== 'object') {
+          if (!isPlainObject(op.set)) {
             errors.push(`${prefix}: "set" must be an object for style operations`);
           } else if (Object.keys(op.set).length === 0) {
             errors.push(`${prefix}: "set" must contain at least one CSS property`);
@@ -204,8 +288,10 @@ export function validatePlan(plan) {
           break;
 
         case OPERATION_TYPES.SET_ATTR:
-          if (!op.attrs || typeof op.attrs !== 'object') {
+          if (!isPlainObject(op.attrs)) {
             errors.push(`${prefix}: "attrs" must be an object`);
+          } else if (Object.keys(op.attrs).length === 0) {
+            errors.push(`${prefix}: "attrs" must contain at least one attribute`);
           } else {
             for (const [key, value] of Object.entries(op.attrs)) {
               if (!ALLOWED_ATTRIBUTES.has(key)) {
@@ -223,7 +309,9 @@ export function validatePlan(plan) {
             errors.push(`${prefix}: "attrs" must be a non-empty array of attribute names`);
           } else {
             for (const key of op.attrs) {
-              if (!ALLOWED_ATTRIBUTES.has(key)) {
+              if (typeof key !== 'string') {
+                errors.push(`${prefix}: attribute names must be strings`);
+              } else if (!ALLOWED_ATTRIBUTES.has(key)) {
                 errors.push(`${prefix}: disallowed attribute "${key}"`);
               }
             }
@@ -272,7 +360,12 @@ export const PLAN_JSON_SCHEMA = {
           target: { type: 'string', pattern: '^e\\d+$' },
           set: { type: 'object', minProperties: 1 },
           class: { type: 'string', pattern: '^[a-zA-Z][a-zA-Z0-9_-]*$' },
-          attrs: { type: 'object' }, // for setAttr
+          attrs: {
+            anyOf: [
+              { type: 'object', additionalProperties: { type: 'string' } }, // setAttr: { name: value }
+              { type: 'array', items: { type: 'string' }, minItems: 1 },   // removeAttr: [name, ...]
+            ],
+          },
         },
         required: ['op', 'target'],
         // Note: per-op property requirements enforced by validatePlan, not JSON Schema
