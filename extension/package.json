@@ -3,7 +3,9 @@
   "type": "module",
   "scripts": {
     "build:inspector": "esbuild Architecture/inspect.js --bundle --format=iife --global-name=TransformerInspector --target=chrome120 --outfile=content/inspector.bundle.js",
-    "test:node": "node --test Architecture/transform-plan.test.mjs",
+    "build:engine": "esbuild Architecture/transform-engine.js --bundle --format=iife --global-name=TransformerEngine --target=chrome120 --outfile=content/engine.bundle.js",
+    "build:all": "npm run build:inspector && npm run build:engine",
+    "test:node": "node --test \"Architecture/*.test.mjs\"",
     "test:browser": "npm run build:inspector && playwright test Architecture/browser-group-regression.spec.cjs"
   },
   "devDependencies": {

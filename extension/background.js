@@ -4,8 +4,8 @@
 // Handles AI provider requests, API key management, and plan validation.
 // Runs in isolated background context - API key never leaves here.
 
-import { createGeminiAdapter } from './architecture/gemini-adapter.js';
-import { validatePlan } from './architecture/transform-plan.js';
+import { createGeminiAdapter } from './Architecture/gemini-adapter.js';
+import { validatePlan } from './Architecture/transform-plan.js';
 
 // Message types
 const MessageType = {
