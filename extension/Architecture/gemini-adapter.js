@@ -6,8 +6,116 @@
 // Model: gemini-4-hydrogen (free tier, 1M context, structured output)
 
 import { AIProviderAdapter, AIProviderError, AI_PROVIDER_CONFIG, validateModelConfig } from './ai-provider.js';
-import { PLAN_JSON_SCHEMA, toGeminiSchema, validatePlan, PLAN_VERSION } from './transform-plan.js';
-import { buildSystemPrompt } from './ai-provider.js';
+import {
+  PLAN_JSON_SCHEMA,
+  toGeminiJsonSchema,
+  toGeminiJsonSchemaV2,
+  validatePlan,
+  validatePlanV2,
+  PLAN_VERSION,
+  PLAN_VERSION_V2,
+  V2_OPERATION_TYPES,
+  DEFAULT_V2_EXECUTABLE_OPS,
+  DEFAULT_V3_MIXED_EXECUTABLE_OPS,
+} from './transform-plan.js';
+import { buildSystemPrompt, buildSystemPromptV2, buildSystemPromptV3 } from './ai-provider.js';
+
+const ALL_V2_OP_NAMES = new Set(Object.values(V2_OPERATION_TYPES));
+const VALID_PLANNER_MODES = new Set(['structural', 'mixed']);
+const HAS_OWN = Object.prototype.hasOwnProperty;
+
+function isStrictPlainObject(value) {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function resolveGenerationOptions(options) {
+  if (options === undefined) {
+    return { planVersion: PLAN_VERSION, allowedOps: null, includeGlobal: true, plannerMode: 'v1' };
+  }
+  if (!isStrictPlainObject(options)) {
+    throw new AIProviderError('Generation options must be a plain object', 'INVALID_OPTIONS');
+  }
+
+  const planVersion = HAS_OWN.call(options, 'planVersion') && options.planVersion !== undefined
+    ? options.planVersion
+    : PLAN_VERSION;
+  if (planVersion === PLAN_VERSION) {
+    return { planVersion: PLAN_VERSION, allowedOps: null, includeGlobal: true, plannerMode: 'v1' };
+  }
+  if (planVersion !== PLAN_VERSION_V2) {
+    throw new AIProviderError(
+      `Unsupported plan version: ${String(planVersion)}`,
+      'UNSUPPORTED_PLAN_VERSION',
+      { planVersion }
+    );
+  }
+
+  const plannerMode = HAS_OWN.call(options, 'plannerMode') && options.plannerMode !== undefined
+    ? options.plannerMode
+    : 'structural';
+  if (typeof plannerMode !== 'string' || !VALID_PLANNER_MODES.has(plannerMode)) {
+    throw new AIProviderError(
+      `Unsupported planner mode: ${String(plannerMode)}`,
+      'INVALID_PLANNER_MODE',
+      { plannerMode }
+    );
+  }
+
+  const isMixed = plannerMode === 'mixed';
+  const defaultIncludeGlobal = isMixed;
+  let includeGlobal = defaultIncludeGlobal;
+  if (HAS_OWN.call(options, 'includeGlobal') && options.includeGlobal !== undefined) {
+    if (typeof options.includeGlobal !== 'boolean') {
+      throw new AIProviderError(
+        'includeGlobal must be a boolean when provided',
+        'INVALID_OPTIONS'
+      );
+    }
+    includeGlobal = options.includeGlobal;
+  }
+
+  const rawAllowed = HAS_OWN.call(options, 'allowedOps') && options.allowedOps !== undefined
+    ? options.allowedOps
+    : (isMixed ? [...DEFAULT_V3_MIXED_EXECUTABLE_OPS] : [...DEFAULT_V2_EXECUTABLE_OPS]);
+  if (!Array.isArray(rawAllowed) || rawAllowed.length === 0) {
+    throw new AIProviderError(
+      'allowedOps must be a non-empty array of V2 operation names',
+      'INVALID_ALLOWED_OPS'
+    );
+  }
+  const uniqueAllowed = [];
+  const seen = new Set();
+  for (let i = 0; i < rawAllowed.length; i++) {
+    if (!HAS_OWN.call(rawAllowed, i)) {
+      throw new AIProviderError(
+        'allowedOps must not be a sparse array',
+        'INVALID_ALLOWED_OPS'
+      );
+    }
+    const opName = rawAllowed[i];
+    if (typeof opName !== 'string' || !ALL_V2_OP_NAMES.has(opName)) {
+      throw new AIProviderError(
+        `Invalid V2 operation "${String(opName)}" in allowedOps`,
+        'INVALID_ALLOWED_OPS',
+        { op: opName }
+      );
+    }
+    if (seen.has(opName)) {
+      throw new AIProviderError(
+        `Duplicate V2 operation "${opName}" in allowedOps`,
+        'INVALID_ALLOWED_OPS',
+        { op: opName }
+      );
+    }
+    seen.add(opName);
+    uniqueAllowed.push(opName);
+  }
+  return { planVersion: PLAN_VERSION_V2, allowedOps: uniqueAllowed, includeGlobal, plannerMode };
+}
 
 /** Default configuration for Gemini adapter. */
 export const GEMINI_CONFIG = {
@@ -223,10 +331,16 @@ export function maybeTruncateBlueprint(blueprint, maxTokens = 100000) {
     if (!keptIds.has(id)) continue;
     if (node && Array.isArray(node.c)) {
       const filteredChildren = node.c.filter(childId => keptIds.has(childId));
-      keptEntries.push([
-        id,
-        filteredChildren.length === node.c.length ? node : { ...node, c: filteredChildren },
-      ]);
+      const droppedCount = node.c.length - filteredChildren.length;
+      if (droppedCount === 0) {
+        keptEntries.push([id, node]);
+      } else {
+        const existingOmit = Number.isInteger(node.omit) && node.omit >= 0 ? node.omit : 0;
+        keptEntries.push([
+          id,
+          { ...node, c: filteredChildren, omit: existingOmit + droppedCount },
+        ]);
+      }
     } else {
       keptEntries.push([id, node]);
     }
@@ -333,11 +447,20 @@ export class GeminiAdapter extends AIProviderAdapter {
   }
 
   /** Builds the request body for the GenerateContent API. */
-  _buildRequestBody(blueprint, userPrompt) {
+  _buildRequestBody(blueprint, userPrompt, options = undefined) {
+    const resolved = resolveGenerationOptions(options);
     const sanitizedBlueprint = sanitizeBlueprintForAI(blueprint);
     const truncatedBlueprint = maybeTruncateBlueprint(sanitizedBlueprint);
 
-    const systemPrompt = buildSystemPrompt(PLAN_JSON_SCHEMA);
+    const systemPrompt = resolved.planVersion === PLAN_VERSION_V2
+      ? (resolved.plannerMode === 'mixed'
+          ? buildSystemPromptV3({ allowedOps: resolved.allowedOps })
+          : buildSystemPromptV2({ allowedOps: resolved.allowedOps }))
+      : buildSystemPrompt(PLAN_JSON_SCHEMA);
+
+    const responseJsonSchema = resolved.planVersion === PLAN_VERSION_V2
+      ? toGeminiJsonSchemaV2({ allowedOps: resolved.allowedOps, includeGlobal: resolved.includeGlobal })
+      : toGeminiJsonSchema();
 
     // Build the blueprint summary for the prompt
     const blueprintSummary = this._createBlueprintSummary(truncatedBlueprint);
@@ -367,7 +490,7 @@ Generate a complete transformation plan as JSON matching the schema.`;
         temperature: this.config.temperature,
         maxOutputTokens: this.config.maxOutputTokens,
         responseMimeType: 'application/json',
-        responseSchema: toGeminiSchema(),
+        responseJsonSchema,
       },
       safetySettings: [
         { category: 'HARM_CATEGORY_HARASSMENT', threshold: 'BLOCK_MEDIUM_AND_ABOVE' },
@@ -452,6 +575,8 @@ Generate a complete transformation plan as JSON matching the schema.`;
         const responseBody = await response.json().catch(() => ({}));
 
         if (!response.ok) {
+          // An HTTP response was received; break any consecutive-timeout streak.
+          consecutiveTimeouts = 0;
           const error = AIProviderError.fromResponse(response.status, responseBody, { attempt });
           // Track the best error (provider errors with HTTP status are most informative)
           if (!bestError || (error.details.status && !bestError.details?.status)) {
@@ -526,11 +651,10 @@ Generate a complete transformation plan as JSON matching the schema.`;
           bestError.details.consecutiveTimeouts = consecutiveTimeouts;
         }
 
-        // Circuit breaker: if we've had 3+ consecutive timeouts, the network path is likely broken
-        // Don't keep retrying indefinitely - fail fast with a clear error
-        if (consecutiveTimeouts >= 3 && attempt < maxRetries) {
-          console.warn(`[GeminiAdapter] ${consecutiveTimeouts} consecutive timeouts detected. Network path may be blocked.`);
-          // Still allow one more attempt in case it's transient
+        // Circuit breaker: stop retrying after 2 consecutive timeouts within this call.
+        if (consecutiveTimeouts >= 2) {
+          console.warn(`[GeminiAdapter] ${consecutiveTimeouts} consecutive timeouts detected; stopping retries.`);
+          break;
         }
 
         if (attempt < maxRetries) {
@@ -547,7 +671,8 @@ Generate a complete transformation plan as JSON matching the schema.`;
   }
 
   /** Parses and validates the AI response. */
-  _parseResponse(responseBody) {
+  _parseResponse(responseBody, options = undefined) {
+    const resolved = resolveGenerationOptions(options);
     // GenerateContent API returns: { candidates: [{ content: { parts: [{ text: '...' }] } }] }
     // With structured output, the text should be valid JSON matching the schema
     const candidate = responseBody?.candidates?.[0];
@@ -572,7 +697,29 @@ Generate a complete transformation plan as JSON matching the schema.`;
       );
     }
 
-    // Validate against our schema
+    if (resolved.planVersion === PLAN_VERSION_V2) {
+      const { valid, errors, errorDetails } = validatePlanV2(plan);
+      if (!valid) {
+        throw new AIProviderError(
+          `Plan validation failed: ${errors.join('; ')}`,
+          'PLAN_VALIDATION_FAILED',
+          { errors, errorDetails, plan, planVersion: PLAN_VERSION_V2 }
+        );
+      }
+      const allowedSet = new Set(resolved.allowedOps);
+      for (const opObj of plan.operations) {
+        if (!allowedSet.has(opObj.op)) {
+          throw new AIProviderError(
+            `Unsupported runtime operation "${opObj.op}". Allowed: ${resolved.allowedOps.join(', ')}`,
+            'UNSUPPORTED_RUNTIME_OPERATION',
+            { op: opObj.op, operationId: opObj.operationId, allowedOps: resolved.allowedOps, plan }
+          );
+        }
+      }
+      return plan;
+    }
+
+    // Validate against V1 schema (unchanged)
     const { valid, errors } = validatePlan(plan);
     if (!valid) {
       throw new AIProviderError(
@@ -586,7 +733,9 @@ Generate a complete transformation plan as JSON matching the schema.`;
   }
 
   /** Generates a transformation plan. */
-  async generatePlan(blueprint, userPrompt) {
+  async generatePlan(blueprint, userPrompt, options = undefined) {
+    const resolved = resolveGenerationOptions(options);
+
     if (!this.isConfigured()) {
       throw new AIProviderError(
         'API key not configured. Call setApiKey() first.',
@@ -602,9 +751,9 @@ Generate a complete transformation plan as JSON matching the schema.`;
       throw new AIProviderError('Empty user prompt', 'EMPTY_PROMPT');
     }
 
-    const body = this._buildRequestBody(blueprint, userPrompt.trim());
+    const body = this._buildRequestBody(blueprint, userPrompt.trim(), resolved);
     const response = await this._requestWithRetry(body);
-    return this._parseResponse(response);
+    return this._parseResponse(response, resolved);
   }
 
   /** Health check - validates API key and model access. */

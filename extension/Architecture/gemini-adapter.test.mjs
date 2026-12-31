@@ -5,8 +5,8 @@
 
 import { describe, it, mock } from 'node:test';
 import assert from 'node:assert';
-import { AIProviderError, AI_PROVIDER_CONFIG } from './ai-provider.js';
-import { validatePlan } from './transform-plan.js';
+import { AIProviderError, AI_PROVIDER_CONFIG, buildSystemPrompt, buildSystemPromptV2, buildSystemPromptV3 } from './ai-provider.js';
+import { validatePlan, ALLOWED_STYLE_PROPERTIES, PLAN_V2_JSON_SCHEMA, DEFAULT_V2_EXECUTABLE_OPS, DEFAULT_V3_MIXED_EXECUTABLE_OPS } from './transform-plan.js';
 import { GeminiAdapter, createGeminiAdapter, GEMINI_CONFIG, maybeTruncateBlueprint } from './gemini-adapter.js';
 import { PLAN_JSON_SCHEMA } from './transform-plan.js';
 
@@ -512,10 +512,11 @@ describe('Gemini Adapter Retry Logic and Timeout Handling', () => {
           (err) => {
             assert.strictEqual(err.code, 'TIMEOUT');
             assert.strictEqual(err.details.isTimeout, true);
+            assert.strictEqual(err.details.consecutiveTimeouts, 2);
             return true;
           }
         );
-        assert.strictEqual(mockFetch.mock.callCount(), 3); // initial + 2 retries
+        assert.strictEqual(mockFetch.mock.callCount(), 2); // stops after 2 consecutive timeouts
       } finally {
         globalThis.fetch = originalFetch;
       }
@@ -606,10 +607,190 @@ describe('Gemini Adapter Retry Logic and Timeout Handling', () => {
           (err) => {
             assert.strictEqual(err.code, 'TIMEOUT');
             assert.strictEqual(err.details.isTimeout, true);
+            assert.strictEqual(err.details.consecutiveTimeouts, 2);
+            return true;
+          }
+        );
+        assert.strictEqual(mockFetch.mock.callCount(), 2);
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+    });
+  });
+
+  describe('Consecutive-timeout circuit breaker (maxRetries: 3)', () => {
+    const makeSlowTimeoutPromise = (options) => new Promise((resolve, reject) => {
+      const timeout = setTimeout(resolve, 1000);
+      if (options?.signal) {
+        options.signal.addEventListener('abort', () => {
+          clearTimeout(timeout);
+          reject(new DOMException('This operation was aborted', 'AbortError'));
+        });
+      }
+    });
+    const okPlanResponse = () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ candidates: [{ content: { parts: [{ text: JSON.stringify({ version: '1.0', intent: 'Test', operations: [] }) }] } }] }),
+    });
+    const err503Response = () => ({
+      ok: false,
+      status: 503,
+      json: async () => ({ error: { message: 'Model overloaded' } }),
+    });
+
+    it('stops after exactly two consecutive timeouts instead of running four attempts', async () => {
+      const adapter = new GeminiAdapter({ ...TEST_CONFIG, maxRetries: 3, timeoutMs: 50 });
+      adapter.setApiKey('test-key');
+      const mockFetch = mock.fn(async (_url, options) => {
+        await makeSlowTimeoutPromise(options);
+        return okPlanResponse();
+      });
+      const originalFetch = globalThis.fetch;
+      globalThis.fetch = mockFetch;
+      try {
+        await assert.rejects(
+          adapter.generatePlan({ nodes: {}, styles: {} }, 'Test prompt'),
+          (err) => {
+            assert.strictEqual(err.code, 'TIMEOUT');
+            assert.strictEqual(err.details.isTimeout, true);
+            assert.strictEqual(err.details.consecutiveTimeouts, 2);
+            return true;
+          }
+        );
+        assert.strictEqual(mockFetch.mock.callCount(), 2);
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+    });
+
+    it('does not stop after one timeout and succeeds on attempt two', async () => {
+      const adapter = new GeminiAdapter({ ...TEST_CONFIG, maxRetries: 3, timeoutMs: 50 });
+      adapter.setApiKey('test-key');
+      let call = 0;
+      const mockFetch = mock.fn(async (_url, options) => {
+        call++;
+        if (call === 1) {
+          await makeSlowTimeoutPromise(options);
+        }
+        return okPlanResponse();
+      });
+      const originalFetch = globalThis.fetch;
+      globalThis.fetch = mockFetch;
+      try {
+        const plan = await adapter.generatePlan({ nodes: {}, styles: {} }, 'Test prompt');
+        assert.strictEqual(mockFetch.mock.callCount(), 2);
+        assert.deepStrictEqual(plan, { version: '1.0', intent: 'Test', operations: [] });
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+    });
+
+    it('resets consecutive timeout counter on HTTP 503 so timeout -> 503 -> timeout -> 200 succeeds on attempt four', async () => {
+      const adapter = new GeminiAdapter({ ...TEST_CONFIG, maxRetries: 3, timeoutMs: 50 });
+      adapter.setApiKey('test-key');
+      let call = 0;
+      const mockFetch = mock.fn(async (_url, options) => {
+        call++;
+        if (call === 1 || call === 3) {
+          await makeSlowTimeoutPromise(options);
+        }
+        if (call === 2) {
+          return err503Response();
+        }
+        return okPlanResponse();
+      });
+      const originalFetch = globalThis.fetch;
+      globalThis.fetch = mockFetch;
+      try {
+        const plan = await adapter.generatePlan({ nodes: {}, styles: {} }, 'Test prompt');
+        assert.strictEqual(mockFetch.mock.callCount(), 4);
+        assert.deepStrictEqual(plan, { version: '1.0', intent: 'Test', operations: [] });
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+    });
+
+    it('still produces four attempts for four consecutive HTTP 503 responses', async () => {
+      const adapter = new GeminiAdapter({ ...TEST_CONFIG, maxRetries: 3, timeoutMs: 50 });
+      adapter.setApiKey('test-key');
+      const mockFetch = mock.fn(async () => err503Response());
+      const originalFetch = globalThis.fetch;
+      globalThis.fetch = mockFetch;
+      try {
+        await assert.rejects(
+          adapter.generatePlan({ nodes: {}, styles: {} }, 'Test prompt'),
+          (err) => {
+            assert.strictEqual(err.code, 'UNAVAILABLE');
+            assert.strictEqual(err.details.status, 503);
+            assert.strictEqual(err.details.retryable, true);
+            return true;
+          }
+        );
+        assert.strictEqual(mockFetch.mock.callCount(), 4);
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+    });
+
+    it('stops on attempt three for 503 -> timeout -> timeout while preserving UNAVAILABLE precedence', async () => {
+      const adapter = new GeminiAdapter({ ...TEST_CONFIG, maxRetries: 3, timeoutMs: 50 });
+      adapter.setApiKey('test-key');
+      let call = 0;
+      const mockFetch = mock.fn(async (_url, options) => {
+        call++;
+        if (call === 1) {
+          return err503Response();
+        }
+        await makeSlowTimeoutPromise(options);
+        return okPlanResponse();
+      });
+      const originalFetch = globalThis.fetch;
+      globalThis.fetch = mockFetch;
+      try {
+        await assert.rejects(
+          adapter.generatePlan({ nodes: {}, styles: {} }, 'Test prompt'),
+          (err) => {
+            assert.strictEqual(err.code, 'UNAVAILABLE');
+            assert.strictEqual(err.details.status, 503);
             return true;
           }
         );
         assert.strictEqual(mockFetch.mock.callCount(), 3);
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+    });
+
+    it('starts subsequent generatePlan() calls on the same adapter with a clean timeout counter', async () => {
+      const adapter = new GeminiAdapter({ ...TEST_CONFIG, maxRetries: 3, timeoutMs: 50 });
+      adapter.setApiKey('test-key');
+      let call = 0;
+      const mockFetch = mock.fn(async (_url, options) => {
+        call++;
+        // Call 1: attempts 1 & 2 timeout -> trips breaker at 2.
+        // Call 2: attempt 3 times out, attempt 4 succeeds with 200.
+        if (call <= 3) {
+          await makeSlowTimeoutPromise(options);
+        }
+        return okPlanResponse();
+      });
+      const originalFetch = globalThis.fetch;
+      globalThis.fetch = mockFetch;
+      try {
+        await assert.rejects(
+          adapter.generatePlan({ nodes: {}, styles: {} }, 'First prompt'),
+          (err) => {
+            assert.strictEqual(err.code, 'TIMEOUT');
+            assert.strictEqual(err.details.consecutiveTimeouts, 2);
+            return true;
+          }
+        );
+        assert.strictEqual(mockFetch.mock.callCount(), 2);
+
+        const plan = await adapter.generatePlan({ nodes: {}, styles: {} }, 'Second prompt');
+        assert.strictEqual(mockFetch.mock.callCount(), 4);
+        assert.deepStrictEqual(plan, { version: '1.0', intent: 'Test', operations: [] });
       } finally {
         globalThis.fetch = originalFetch;
       }
@@ -989,6 +1170,295 @@ describe('Gemini Adapter Blueprint Truncation', () => {
     assert.strictEqual(Object.keys(truncated.nodes).length, 0);
     assert.strictEqual(truncated.limits.nodesKept, 0);
     assert.strictEqual(truncated.root, null);
+  });
+});
+
+describe('Gemini Adapter responseJsonSchema Transport Config', () => {
+  it('sends responseJsonSchema (not responseSchema) with additionalProperties preserved', () => {
+    const adapter = new GeminiAdapter();
+    const body = adapter._buildRequestBody({ v: '0.1', meta: { host: 'example.com', epoch: 1 }, nodes: {}, styles: {} }, 'Make it dark');
+
+    assert.strictEqual(body.generationConfig.responseMimeType, 'application/json');
+    assert.ok('responseJsonSchema' in body.generationConfig, 'responseJsonSchema should be set');
+    assert.ok(!('responseSchema' in body.generationConfig), 'legacy responseSchema must not also be sent');
+
+    const schema = body.generationConfig.responseJsonSchema;
+    assert.deepStrictEqual(schema.properties.operations.items.properties.set.additionalProperties, { type: 'string' });
+    assert.deepStrictEqual(schema.properties.global.properties.cssVariables.additionalProperties, { type: 'string' });
+    assert.deepStrictEqual(schema.properties.operations.items.properties.attrs.anyOf[0].additionalProperties, { type: 'string' });
+    assert.deepStrictEqual(schema.properties.operations.items.properties.attrs.anyOf[1], { type: 'array', items: { type: 'string' } });
+  });
+
+  it('keeps _parseResponse() strict and rejects empty style.set objects', () => {
+    const adapter = new GeminiAdapter();
+    const badPlan = {
+      version: '1.0',
+      intent: 'Dark theme',
+      operations: [{ op: 'style', target: 'e1', set: {} }],
+    };
+    const responseBody = {
+      candidates: [{ content: { parts: [{ text: JSON.stringify(badPlan) }] } }],
+    };
+
+    assert.throws(
+      () => adapter._parseResponse(responseBody),
+      (err) => err.code === 'PLAN_VALIDATION_FAILED' && err.message.includes('set" must contain at least one CSS property')
+    );
+  });
+});
+
+describe('AI Provider System Prompt Allowlist & Efficiency Rules', () => {
+  it('embeds the complete dynamic ALLOWED_STYLE_PROPERTIES list without duplicating it', () => {
+    const prompt = buildSystemPrompt();
+    const expectedList = Array.from(ALLOWED_STYLE_PROPERTIES).join(', ');
+    assert.ok(prompt.includes(expectedList), 'prompt must include the full dynamic allowlist');
+
+    for (const prop of ALLOWED_STYLE_PROPERTIES) {
+      assert.ok(prompt.includes(prop), `prompt missing allowlisted property "${prop}"`);
+    }
+
+    // Dynamic proof: mutating ALLOWED_STYLE_PROPERTIES temporarily updates the prompt output.
+    const probeProp = '__dynamicPromptProbe__';
+    ALLOWED_STYLE_PROPERTIES.add(probeProp);
+    try {
+      assert.ok(buildSystemPrompt().includes(probeProp), 'prompt must read ALLOWED_STYLE_PROPERTIES dynamically');
+    } finally {
+      ALLOWED_STYLE_PROPERTIES.delete(probeProp);
+    }
+  });
+
+  it('includes camelCase, global.cssVariables, inline --* prohibition, and operation-efficiency guidance', () => {
+    const prompt = buildSystemPrompt();
+    assert.match(prompt, /camelCase/i);
+    assert.match(prompt, /global\.cssVariables/);
+    assert.match(prompt, /Inline CSS custom properties \(`--\*\`\) are NOT allowed inside `operation\.set`/);
+    assert.match(prompt, /10–30 meaningful operations/);
+    assert.match(prompt, /never pad the plan/i);
+  });
+});
+
+describe('V2 version-aware GeminiAdapter & buildSystemPromptV2 (Stage P1)', () => {
+  it('buildSystemPromptV2 documents V2 structural rules and excludes deferred global/visual ops', () => {
+    const prompt = buildSystemPromptV2();
+    assert.match(prompt, /operationId/);
+    assert.match(prompt, /containerId/);
+    assert.match(prompt, /createContainer/);
+    assert.match(prompt, /group/);
+    assert.match(prompt, /anchor` MUST equal `targets\[0\]`/);
+    assert.match(prompt, /contiguous/i);
+    assert.match(prompt, /Do NOT emit `global\.cssVariables` or `global\.colorScheme`/);
+    assert.match(prompt, /Never invent element IDs/i);
+  });
+
+  it('keeps default generatePlan() on V1 and uses V2 prompt + filtered schema when planVersion is 2.0', async () => {
+    const beforeSchema = JSON.stringify(PLAN_V2_JSON_SCHEMA);
+    const adapter = createGeminiAdapter({ apiKey: 'test-key-123' });
+    const bp = {
+      v: '0.1',
+      meta: { host: 'example.com', epoch: 1, viewport: [1200, 900], colorScheme: 'light' },
+      root: 'e1',
+      nodes: { e1: { t: 'body', c: ['e2'] }, e2: { t: 'main', c: ['e3', 'e4'] }, e3: { t: 'article' }, e4: { t: 'article' } },
+      styles: {},
+      inferred: { regions: [], groups: [] },
+    };
+
+    const v1Body = adapter._buildRequestBody(bp, 'Dark theme');
+    assert.ok(v1Body.generationConfig.responseJsonSchema.properties.version.enum[0] === '1.0');
+    assert.ok('global' in v1Body.generationConfig.responseJsonSchema.properties);
+
+    const v2Body = adapter._buildRequestBody(bp, 'Group articles', { planVersion: '2.0' });
+    assert.equal(v2Body.generationConfig.responseJsonSchema.properties.version.enum[0], '2.0');
+    assert.equal('global' in v2Body.generationConfig.responseJsonSchema.properties, false);
+    assert.deepEqual(
+      v2Body.generationConfig.responseJsonSchema.properties.operations.items.anyOf.map((v) => v.properties.op.enum[0]),
+      [...DEFAULT_V2_EXECUTABLE_OPS]
+    );
+    assert.match(v2Body.contents[0].parts[0].text, /Structural Design Planner/);
+    assert.strictEqual(JSON.stringify(PLAN_V2_JSON_SCHEMA), beforeSchema);
+  });
+
+  it('validates V2 responses via validatePlanV2, rejects unsupported runtime ops, and rejects unsupported versions before fetch', async () => {
+    const adapter = createGeminiAdapter({ apiKey: 'test-key-123' });
+    const bp = { meta: { host: 'example.com', epoch: 1 }, nodes: {} };
+
+    // Valid V2 group response passes
+    const validPlan = {
+      version: '2.0',
+      intent: 'Group two cards',
+      operations: [{
+        operationId: 'op1',
+        op: 'group',
+        containerId: 'c1',
+        tag: 'section',
+        targets: ['e3', 'e4'],
+        anchor: 'e3',
+        placement: 'before',
+      }],
+    };
+    const parsed = adapter._parseResponse(
+      { candidates: [{ content: { parts: [{ text: JSON.stringify(validPlan) }] } }] },
+      { planVersion: '2.0' }
+    );
+    assert.deepStrictEqual(parsed, validPlan);
+
+    // Schema-valid but runtime-unsupported op (style) is rejected explicitly
+    const mixedPlan = {
+      version: '2.0',
+      intent: 'Mixed style op',
+      operations: [{ operationId: 'op1', op: 'style', targetId: 'e3', set: { color: '#fff' } }],
+    };
+    assert.throws(
+      () => adapter._parseResponse(
+        { candidates: [{ content: { parts: [{ text: JSON.stringify(mixedPlan) }] } }] },
+        { planVersion: '2.0' }
+      ),
+      (err) => err instanceof AIProviderError && err.code === 'UNSUPPORTED_RUNTIME_OPERATION'
+    );
+
+    // Unsupported planVersion and invalid options fail fast before calling fetch
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = () => { throw new Error('fetch must not be called'); };
+    try {
+      await assert.rejects(
+        () => adapter.generatePlan(bp, 'Test', { planVersion: '3.0' }),
+        (err) => err instanceof AIProviderError && err.code === 'UNSUPPORTED_PLAN_VERSION'
+      );
+      await assert.rejects(
+        () => adapter.generatePlan(bp, 'Test', { planVersion: null }),
+        (err) => err instanceof AIProviderError && err.code === 'UNSUPPORTED_PLAN_VERSION'
+      );
+      await assert.rejects(
+        () => adapter.generatePlan(bp, 'Test', []),
+        (err) => err instanceof AIProviderError && err.code === 'INVALID_OPTIONS'
+      );
+      await assert.rejects(
+        () => adapter.generatePlan(bp, 'Test', new Date()),
+        (err) => err instanceof AIProviderError && err.code === 'INVALID_OPTIONS'
+      );
+      await assert.rejects(
+        () => adapter.generatePlan(bp, 'Test', Object.create({ planVersion: '2.0' })),
+        (err) => err instanceof AIProviderError && err.code === 'INVALID_OPTIONS'
+      );
+      await assert.rejects(
+        () => adapter.generatePlan(bp, 'Test', { planVersion: '2.0', allowedOps: ['group', 'group'] }),
+        (err) => err instanceof AIProviderError && err.code === 'INVALID_ALLOWED_OPS'
+      );
+      await assert.rejects(
+        () => adapter.generatePlan(bp, 'Test', { planVersion: '2.0', allowedOps: [, 'group'] }),
+        (err) => err instanceof AIProviderError && err.code === 'INVALID_ALLOWED_OPS'
+      );
+      await assert.rejects(
+        () => adapter.generatePlan(bp, 'Test', { planVersion: '2.0', allowedOps: [] }),
+        (err) => err instanceof AIProviderError && err.code === 'INVALID_ALLOWED_OPS'
+      );
+      await assert.rejects(
+        () => adapter.generatePlan(bp, 'Test', { planVersion: '2.0', plannerMode: 'unknown' }),
+        (err) => err instanceof AIProviderError && err.code === 'INVALID_PLANNER_MODE'
+      );
+      await assert.rejects(
+        () => adapter.generatePlan(bp, 'Test', { planVersion: '2.0', plannerMode: 'mixed', includeGlobal: 'yes' }),
+        (err) => err instanceof AIProviderError && err.code === 'INVALID_OPTIONS'
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+});
+
+describe('V3 mixed planner prompt, schema, and truncation omit markers', () => {
+  it('buildSystemPromptV3 covers redesign, dependencies, grid/flex, classes, bans, and limits without transition/animation', () => {
+    const prompt = buildSystemPromptV3();
+    assert.match(prompt, /Substantial structural and visual redesign/i);
+    assert.match(prompt, /implicit dependency edge/i);
+    assert.match(prompt, /phase ordering/i);
+    assert.match(prompt, /Do NOT.*prerequisite/i);
+    assert.match(prompt, /new wrapper `cN`.*grid/i);
+    assert.match(prompt, /does NOT expose existing CSS class names/i);
+    assert.match(prompt, /Never invent or guess existing site class names/i);
+    assert.match(prompt, /No `transition` or `animation` shorthand/i);
+    assert.match(prompt, /No `!important`/i);
+    assert.match(prompt, /never return `operations: \[\]`/i);
+    assert.match(prompt, /Every ID listed in `dependsOn` \*\*must\*\* exist/i);
+    assert.match(prompt, /NO trailing semicolon/i);
+    assert.match(prompt, /150/);
+    assert.match(prompt, /262144/);
+
+    // Verify transition and animation are omitted from the dynamic allowlist line.
+    const allowlistMatch = prompt.match(/Use ONLY camelCase properties from this allowlist[^\n]*:\n\s*(.+)/);
+    assert.ok(allowlistMatch, 'prompt must contain the dynamic V3 style allowlist');
+    const props = allowlistMatch[1].split(',').map((s) => s.trim());
+    assert.ok(props.includes('backgroundColor'));
+    assert.ok(props.includes('margin'));
+    assert.equal(props.includes('transition'), false);
+    assert.equal(props.includes('animation'), false);
+  });
+
+  it('builds V3 mixed request with global + all 7 ops while keeping V1 and V2 untouched', () => {
+    const beforeSchema = JSON.stringify(PLAN_V2_JSON_SCHEMA);
+    const adapter = createGeminiAdapter({ apiKey: 'test-key-123' });
+    const bp = {
+      v: '0.1',
+      meta: { host: 'example.com', epoch: 1, viewport: [1200, 900], colorScheme: 'light' },
+      root: 'e1',
+      nodes: { e1: { t: 'body', c: ['e2'] }, e2: { t: 'main', c: ['e3', 'e4'] }, e3: { t: 'article' }, e4: { t: 'article' } },
+      styles: {},
+      inferred: { regions: [], groups: [] },
+    };
+
+    const v3Body = adapter._buildRequestBody(bp, 'Redesign into modern card grid', {
+      planVersion: '2.0',
+      plannerMode: 'mixed',
+    });
+    const v3Schema = v3Body.generationConfig.responseJsonSchema;
+    assert.equal(v3Schema.properties.version.enum[0], '2.0');
+    assert.ok('global' in v3Schema.properties, 'V3 schema must include global');
+    assert.deepEqual(
+      v3Schema.properties.operations.items.anyOf.map((v) => v.properties.op.enum[0]),
+      [...DEFAULT_V3_MIXED_EXECUTABLE_OPS]
+    );
+    assert.match(v3Body.contents[0].parts[0].text, /Mixed UI Transformation Planner/);
+
+    // V2 structural default remains strictly 2 ops without global.
+    const v2Body = adapter._buildRequestBody(bp, 'Group articles', { planVersion: '2.0' });
+    assert.equal('global' in v2Body.generationConfig.responseJsonSchema.properties, false);
+    assert.deepEqual(
+      v2Body.generationConfig.responseJsonSchema.properties.operations.items.anyOf.map((v) => v.properties.op.enum[0]),
+      [...DEFAULT_V2_EXECUTABLE_OPS]
+    );
+    assert.strictEqual(JSON.stringify(PLAN_V2_JSON_SCHEMA), beforeSchema);
+  });
+
+  it('maybeTruncateBlueprint increments omit count for dropped middle siblings without mutating original blueprint', () => {
+    const bp = {
+      v: '0.1',
+      meta: { host: 'example.com', epoch: 1 },
+      root: 'e1',
+      nodes: {
+        e1: { t: 'body', c: ['e2', 'e3', 'e4', 'e5', 'e6'], omit: 2 },
+        e2: { t: 'header', r: 'banner', tx: 'Header filler padding text for truncation budget' },
+        e3: { t: 'div', tx: 'Middle dropped sibling A filler text padding for budget' },
+        e4: { t: 'div', tx: 'Middle dropped sibling B filler text padding for budget' },
+        e5: { t: 'footer', r: 'contentinfo', tx: 'Footer filler padding text for truncation budget' },
+        e6: { t: 'div', tx: 'Extra trailing sibling filler text padding for budget' },
+      },
+      styles: {},
+      inferred: {
+        regions: [
+          { id: 'r1', role: 'banner', kind: 'banner', nodes: ['e2'], conf: 0.9, ev: [] },
+          { id: 'r2', role: 'contentinfo', kind: 'contentinfo', nodes: ['e5'], conf: 0.9, ev: [] },
+        ],
+        groups: [],
+      },
+    };
+    const originalSnapshot = JSON.stringify(bp);
+
+    // Budget keeps exactly 3 nodes: root e1, banner e2, contentinfo e5 (drops e3, e4, e6).
+    const truncated = maybeTruncateBlueprint(bp, 150);
+    assert.strictEqual(truncated.limits.truncated, true);
+    assert.deepStrictEqual(truncated.nodes.e1.c, ['e2', 'e5']);
+    // Pre-existing omit (2) + 3 newly dropped children (e3, e4, e6) = 5.
+    assert.strictEqual(truncated.nodes.e1.omit, 5);
+    assert.strictEqual(JSON.stringify(bp), originalSnapshot, 'original blueprint must remain completely unmutated');
   });
 });
 

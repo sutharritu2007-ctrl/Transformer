@@ -94,7 +94,7 @@ export function serialize({ records, stats, warnings, styles, timers, config, me
     groups: (normalizedInferred.groups || []).slice(0, 8).map((g) => ({ id: g.id, kind: g.kind, count: g.count, conf: g.conf, parent: g.parent })),
   };
 
-  return {
+  const blueprint = {
     v: '0.1',
     meta,
     limits: {
@@ -116,10 +116,15 @@ export function serialize({ records, stats, warnings, styles, timers, config, me
     },
     diag: { stats, timersMs, styleCount: styles.size, bytes: 0, totalMs: 0 },
   };
+
+  // Internal target classification metadata is never attached to the blueprint.
+  // Trusted callers access it via registry.getMeta(id) or the separate `targetMeta`
+  // sibling returned directly by inspect().
+  return blueprint;
 }
 
-/** What the planner would receive: everything except the debug section. */
+/** What the planner would receive: everything except debug and any stray target metadata. */
 export function toPlannerView(blueprint) {
-  const { diag, ...rest } = blueprint; // eslint-disable-line no-unused-vars
+  const { diag, targetMeta, ...rest } = blueprint; // eslint-disable-line no-unused-vars
   return rest;
 }

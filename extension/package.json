@@ -4,7 +4,9 @@
   "scripts": {
     "build:inspector": "esbuild Architecture/inspect.js --bundle --format=iife --global-name=TransformerInspector --target=chrome120 --outfile=content/inspector.bundle.js",
     "build:engine": "esbuild Architecture/transform-engine.js --bundle --format=iife --global-name=TransformerEngine --target=chrome120 --outfile=content/engine.bundle.js",
-    "build:all": "npm run build:inspector && npm run build:engine",
+    "build:structural": "esbuild Architecture/structural-engine.js --bundle --format=iife --global-name=TransformerStructuralEngine --target=chrome120 --banner:js=\"if (!globalThis.TransformerStructuralEngine) {\" --footer:js=\"globalThis.TransformerStructuralEngine = TransformerStructuralEngine; }\" --outfile=content/structural-engine.bundle.js",
+    "build:mixed": "esbuild Architecture/mixed-engine.js --bundle --format=iife --global-name=TransformerMixedEngine --target=chrome120 --banner:js=\"if (!globalThis.TransformerMixedEngine) {\" --footer:js=\"globalThis.TransformerMixedEngine = TransformerMixedEngine; }\" --outfile=content/mixed-engine.bundle.js",
+    "build:all": "npm run build:inspector && npm run build:engine && npm run build:structural && npm run build:mixed",
     "test:node": "node --test \"Architecture/*.test.mjs\"",
     "test:browser": "npm run build:inspector && playwright test Architecture/browser-group-regression.spec.cjs"
   },

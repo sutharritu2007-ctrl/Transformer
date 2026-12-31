@@ -43,6 +43,17 @@ import {
   validateCssValue,
   PLAN_VERSION
 } from './transform-plan.js';
+import {
+  evaluateStyleSet,
+  evaluateMergedTargetStyles,
+  evaluateMergedTargetAttributes,
+  evaluateGlobalCssVariables,
+} from './preservation-policy.js';
+import {
+  classifyBlueprintNode,
+  validateTargetMeta,
+  isValidProtectValue,
+} from './target-tier.js';
 
 /**
  * Maximum number of operations allowed in a single plan.
@@ -486,14 +497,552 @@ function detectConflicts(instructions) {
   return conflicts;
 }
 
+function isStrictPlainObject(value) {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * Build own-property policy metadata options for a target ID.
+ *
+ * Trust boundary:
+ * - Never reads `blueprint.targetMeta` or any planner/plan fields.
+ * - Accepts only ordinary plain objects (`Object.prototype`) or null-prototype
+ *   objects for `compilerOptions`, and checks own properties exclusively.
+ * - In production `background.js`, `options` is omitted so metadata comes
+ *   strictly from conservative `classifyBlueprintNode()` (never decorative,
+ *   never treats `hasOwnText: false` as verified absence of accessible text).
+ * - An optional internal seam (`options.getTargetMeta` or
+ *   `options.targetMetaById`) exists for isolated unit tests and validated
+ *   callers; candidate records are strictly checked via `validateTargetMeta()`.
+ *   Note: shape validation alone does not authenticate caller provenance.
+ */
+function resolveTargetPolicyMetadata(targetId, blueprint, compilerOptions) {
+  const validOptions = isStrictPlainObject(compilerOptions);
+  const hasOwnGetTargetMeta =
+    validOptions &&
+    hasOwn(compilerOptions, 'getTargetMeta') &&
+    typeof compilerOptions.getTargetMeta === 'function';
+  const hasOwnTargetMetaById =
+    validOptions &&
+    hasOwn(compilerOptions, 'targetMetaById') &&
+    isStrictPlainObject(compilerOptions.targetMetaById);
+  const hasInternalSeam = hasOwnGetTargetMeta || hasOwnTargetMetaById;
+
+  if (hasInternalSeam) {
+    let candidate = null;
+    if (hasOwnGetTargetMeta) {
+      try {
+        candidate = compilerOptions.getTargetMeta(targetId);
+      } catch (_) {
+        candidate = null;
+      }
+    } else if (hasOwn(compilerOptions.targetMetaById, targetId)) {
+      candidate = compilerOptions.targetMetaById[targetId];
+    }
+
+    if (candidate && validateTargetMeta(candidate).valid) {
+      const knownComplete = candidate.complete === true && candidate.protect === null;
+      const metaOpts = {
+        targetTier: candidate.tier,
+        protect: candidate.protect,
+        complete: candidate.complete,
+      };
+      if (knownComplete) {
+        metaOpts.hasOwnText = candidate.hasOwnText;
+      }
+      return {
+        metaOpts,
+        effectiveTier: knownComplete || candidate.tier !== 'decorative' ? candidate.tier : null,
+        evidenceStatus: knownComplete ? 'known-complete' : 'incomplete',
+      };
+    }
+
+    return {
+      metaOpts: {},
+      effectiveTier: null,
+      evidenceStatus: 'unknown',
+    };
+  }
+
+  // Default conservative blueprint fallback (ignores any spoofed blueprint.targetMeta).
+  const fallback = classifyBlueprintNode(targetId, blueprint);
+  if (!fallback) {
+    return {
+      metaOpts: {},
+      effectiveTier: null,
+      evidenceStatus: 'unknown',
+    };
+  }
+
+  // Serialized blueprints cannot prove absence of text (e.g. <label>, title,
+  // descendants, aria-labelledby). Pass hasOwnText ONLY when verified true.
+  const metaOpts = {
+    targetTier: fallback.tier,
+    protect: fallback.protect,
+    complete: fallback.complete,
+  };
+  if (fallback.complete === true && fallback.protect === null && fallback.hasOwnText === true) {
+    metaOpts.hasOwnText = true;
+  }
+
+  return {
+    metaOpts,
+    effectiveTier: fallback.tier,
+    evidenceStatus: 'blueprint-fallback',
+  };
+}
+
+function resolveExistingAttrsForTest(targetId, compilerOptions) {
+  if (
+    isStrictPlainObject(compilerOptions) &&
+    hasOwn(compilerOptions, 'existingAttrsById') &&
+    isStrictPlainObject(compilerOptions.existingAttrsById) &&
+    hasOwn(compilerOptions.existingAttrsById, targetId) &&
+    isStrictPlainObject(compilerOptions.existingAttrsById[targetId])
+  ) {
+    return compilerOptions.existingAttrsById[targetId];
+  }
+  return null;
+}
+
+function sortUniqueStrings(values) {
+  const seen = new Set();
+  const out = [];
+  for (const v of values) {
+    if (typeof v === 'string' && v.length > 0 && !seen.has(v)) {
+      seen.add(v);
+      out.push(v);
+    }
+  }
+  out.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return out;
+}
+
+function mapPolicyFinding(finding, context = {}) {
+  const diag = {
+    level: finding.severity === 'error' ? 'error' : 'warning',
+    code: finding.code,
+    message: finding.message,
+  };
+
+  if (context.targetId !== undefined) diag.targetId = context.targetId;
+  if (context.scope !== undefined) diag.scope = context.scope;
+  if (context.operationIndex !== undefined) diag.operationIndex = context.operationIndex;
+
+  const opIds = [];
+  if (Array.isArray(finding.operationIds)) opIds.push(...finding.operationIds);
+  if (typeof finding.operationId === 'string') opIds.push(finding.operationId);
+  if (Array.isArray(context.operationIds)) opIds.push(...context.operationIds);
+  const uniqueOpIds = sortUniqueStrings(opIds);
+  if (uniqueOpIds.length > 0) diag.operationIds = uniqueOpIds;
+
+  if (typeof finding.property === 'string') diag.property = finding.property;
+  if (typeof finding.attribute === 'string') diag.attribute = finding.attribute;
+  if (typeof finding.variable === 'string') diag.variable = finding.variable;
+  if (typeof finding.referencedVariable === 'string') diag.referencedVariable = finding.referencedVariable;
+  if (typeof finding.cycleKind === 'string') diag.cycleKind = finding.cycleKind;
+  if (typeof context.evidenceStatus === 'string') diag.evidenceStatus = context.evidenceStatus;
+  if (hasOwn(finding, 'targetTier') && finding.targetTier !== undefined) {
+    diag.targetTier = finding.targetTier;
+  }
+  if (finding.requiresRuntimeVerification === true || context.requiresRuntimeVerification === true) {
+    diag.requiresRuntimeVerification = true;
+  }
+
+  const details = {};
+  if (typeof finding.category === 'string') details.category = finding.category;
+  if (Array.isArray(finding.properties)) details.properties = [...finding.properties];
+  if (Array.isArray(finding.existingStateAttrs)) details.existingStateAttrs = [...finding.existingStateAttrs];
+  if (typeof finding.previouslyNamed === 'boolean') details.previouslyNamed = finding.previouslyNamed;
+  if (typeof finding.metadataStatus === 'string') details.metadataStatus = finding.metadataStatus;
+  if (Object.keys(details).length > 0) diag.details = details;
+
+  return diag;
+}
+
+/**
+ * Evaluate valid compiled instructions and global CSS variables against
+ * preservation-policy.js without mutating instructions or blueprint.
+ *
+ * - Style ops are evaluated both individually and per-target merged (so later
+ *   safe overrides never erase earlier destructive violations, and split
+ *   multi-op attacks are caught).
+ * - Attribute ops are evaluated via evaluateMergedTargetAttributes() (preserves
+ *   both individual per-op findings and final-state combined findings).
+ * - Class ops (`addClass` / `removeClass`) cannot be evaluated statically
+ *   because arbitrary site stylesheet effects require runtime verification.
+ */
+function evaluatePreservationPolicies(instructions, compiledGlobal, blueprint, compilerOptions) {
+  const diagnostics = [];
+  const cssVariables = isPlainObject(compiledGlobal?.cssVariables)
+    ? compiledGlobal.cssVariables
+    : {};
+
+  // 1. Global CSS variable declaration graph.
+  if (Object.keys(cssVariables).length > 0) {
+    const globalEval = evaluateGlobalCssVariables(cssVariables);
+    for (const f of globalEval.violations) {
+      diagnostics.push(
+        mapPolicyFinding(f, {
+          scope: 'global',
+          requiresRuntimeVerification: globalEval.requiresRuntimeVerification,
+        })
+      );
+    }
+    for (const f of globalEval.warnings) {
+      diagnostics.push(
+        mapPolicyFinding(f, {
+          scope: 'global',
+          requiresRuntimeVerification: true,
+        })
+      );
+    }
+    if (
+      globalEval.requiresRuntimeVerification === true &&
+      globalEval.violations.length === 0 &&
+      globalEval.warnings.length === 0
+    ) {
+      diagnostics.push({
+        level: 'warning',
+        code: 'GLOBAL_CSS_VARS_REQUIRE_RUNTIME_VERIFICATION',
+        message: globalEval.runtimeVerificationNote,
+        scope: 'global',
+        requiresRuntimeVerification: true,
+        details: {
+          category: 'runtime-verification',
+          variables: sortUniqueStrings(Object.keys(cssVariables)),
+        },
+      });
+    }
+  }
+
+  // 2. Group valid instructions by targetId in deterministic execution order.
+  const ordered = [...instructions].sort((a, b) => {
+    if (a.order !== b.order) return a.order - b.order;
+    if (a.sourceIndex !== b.sourceIndex) return a.sourceIndex - b.sourceIndex;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+
+  const byTarget = new Map();
+  for (const instr of ordered) {
+    let list = byTarget.get(instr.targetId);
+    if (!list) {
+      list = [];
+      byTarget.set(instr.targetId, list);
+    }
+    list.push(instr);
+  }
+
+  const targetIds = [...byTarget.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  for (const targetId of targetIds) {
+    const targetInstrs = byTarget.get(targetId);
+    const { metaOpts, effectiveTier, evidenceStatus } = resolveTargetPolicyMetadata(
+      targetId,
+      blueprint,
+      compilerOptions
+    );
+    const styleInstrs = targetInstrs.filter((i) => i.type === OPERATION_TYPES.STYLE);
+    const attrInstrs = targetInstrs.filter(
+      (i) => i.type === OPERATION_TYPES.SET_ATTR || i.type === OPERATION_TYPES.REMOVE_ATTR
+    );
+
+    // Individual style instruction evaluation.
+    for (const instr of styleInstrs) {
+      const evalRes = evaluateStyleSet(instr.payload, {
+        targetTier: effectiveTier,
+        cssVariables,
+      });
+      for (const f of evalRes.violations) {
+        diagnostics.push(
+          mapPolicyFinding(f, {
+            targetId,
+            scope: 'target',
+            operationIndex: instr.sourceIndex,
+            operationIds: [instr.id],
+            evidenceStatus,
+          })
+        );
+      }
+      for (const f of evalRes.warnings) {
+        diagnostics.push(
+          mapPolicyFinding(f, {
+            targetId,
+            scope: 'target',
+            operationIndex: instr.sourceIndex,
+            operationIds: [instr.id],
+            evidenceStatus,
+          })
+        );
+      }
+    }
+
+    // Merged per-target style evaluation (catches split multi-op combinations).
+    if (styleInstrs.length > 1) {
+      const mergedRes = evaluateMergedTargetStyles(
+        styleInstrs.map((i) => ({ set: i.payload })),
+        { targetTier: effectiveTier, cssVariables }
+      );
+      const sourceIndexByOpId = new Map();
+      for (const instr of styleInstrs) {
+        if (!sourceIndexByOpId.has(instr.id)) {
+          sourceIndexByOpId.set(instr.id, instr.sourceIndex);
+        }
+      }
+      const resolveStyleIndex = (opIds) => {
+        const indices = opIds
+          .map((id) => sourceIndexByOpId.get(id))
+          .filter((idx) => typeof idx === 'number');
+        if (indices.length > 0) return Math.min(...indices);
+        return Math.min(...styleInstrs.map((i) => i.sourceIndex));
+      };
+      const attrOpsForFinding = (f) => {
+        if (typeof f.property === 'string') {
+          const matching = styleInstrs
+            .filter((i) => hasOwn(i.payload, f.property))
+            .map((i) => i.id);
+          if (matching.length > 0) return matching;
+        }
+        if (Array.isArray(f.properties) && f.properties.length > 0) {
+          const propSet = new Set(f.properties);
+          const matching = styleInstrs
+            .filter((i) => Object.keys(i.payload).some((p) => propSet.has(p)))
+            .map((i) => i.id);
+          if (matching.length > 0) return matching;
+        }
+        return styleInstrs.map((i) => i.id);
+      };
+
+      for (const f of mergedRes.violations) {
+        const opIds = attrOpsForFinding(f);
+        diagnostics.push(
+          mapPolicyFinding(f, {
+            targetId,
+            scope: 'target',
+            operationIndex: resolveStyleIndex(opIds),
+            operationIds: opIds,
+            evidenceStatus,
+          })
+        );
+      }
+      for (const f of mergedRes.warnings) {
+        const opIds = attrOpsForFinding(f);
+        diagnostics.push(
+          mapPolicyFinding(f, {
+            targetId,
+            scope: 'target',
+            operationIndex: resolveStyleIndex(opIds),
+            operationIds: opIds,
+            evidenceStatus,
+          })
+        );
+      }
+    }
+
+    // Attribute evaluation (both individual per-op and final-state combined).
+    if (attrInstrs.length > 0) {
+      const existingAttrs = resolveExistingAttrsForTest(targetId, compilerOptions);
+      const attrPolicyOpts = { ...metaOpts };
+      if (existingAttrs) {
+        attrPolicyOpts.existingAttrs = existingAttrs;
+      }
+
+      const sourceIndexByOpId = new Map();
+      for (const instr of attrInstrs) {
+        if (!sourceIndexByOpId.has(instr.id)) {
+          sourceIndexByOpId.set(instr.id, instr.sourceIndex);
+        }
+      }
+      const resolveIndex = (f) => {
+        if (typeof f.operationId === 'string' && sourceIndexByOpId.has(f.operationId)) {
+          return sourceIndexByOpId.get(f.operationId);
+        }
+        if (Array.isArray(f.operationIds)) {
+          const indices = f.operationIds
+            .map((id) => sourceIndexByOpId.get(id))
+            .filter((idx) => typeof idx === 'number');
+          if (indices.length > 0) return Math.min(...indices);
+        }
+        return Math.min(...attrInstrs.map((i) => i.sourceIndex));
+      };
+
+      const attrEval = evaluateMergedTargetAttributes(attrInstrs, attrPolicyOpts);
+      for (const f of attrEval.violations) {
+        diagnostics.push(
+          mapPolicyFinding(f, {
+            targetId,
+            scope: 'target',
+            operationIndex: resolveIndex(f),
+            evidenceStatus,
+          })
+        );
+      }
+      for (const f of attrEval.warnings) {
+        diagnostics.push(
+          mapPolicyFinding(f, {
+            targetId,
+            scope: 'target',
+            operationIndex: resolveIndex(f),
+            evidenceStatus,
+          })
+        );
+      }
+    }
+  }
+
+  return diagnostics;
+}
+
+const METADATA_STATUS_RANK = new Map([
+  ['known-complete', 0],
+  ['incomplete', 1],
+  ['unknown', 2],
+]);
+
+function cloneDiagnosticDetails(details) {
+  if (!isPlainObject(details)) return undefined;
+  const copy = { ...details };
+  for (const key of ['properties', 'existingStateAttrs', 'variables']) {
+    if (Array.isArray(details[key])) {
+      copy[key] = sortUniqueStrings(details[key]);
+    }
+  }
+  return copy;
+}
+
+function mergeDiagnosticDetails(existing, incoming) {
+  if (!isPlainObject(incoming)) return existing;
+  if (!isPlainObject(existing)) return cloneDiagnosticDetails(incoming);
+
+  const merged = { ...existing };
+  for (const key of ['properties', 'existingStateAttrs', 'variables']) {
+    if (Array.isArray(existing[key]) || Array.isArray(incoming[key])) {
+      merged[key] = sortUniqueStrings([
+        ...(Array.isArray(existing[key]) ? existing[key] : []),
+        ...(Array.isArray(incoming[key]) ? incoming[key] : []),
+      ]);
+    }
+  }
+
+  if (typeof incoming.firstOperationIndex === 'number') {
+    if (
+      typeof merged.firstOperationIndex !== 'number' ||
+      incoming.firstOperationIndex < merged.firstOperationIndex
+    ) {
+      merged.firstOperationIndex = incoming.firstOperationIndex;
+    }
+  }
+
+  if (typeof incoming.metadataStatus === 'string') {
+    if (typeof merged.metadataStatus !== 'string') {
+      merged.metadataStatus = incoming.metadataStatus;
+    } else {
+      const existingRank = METADATA_STATUS_RANK.get(merged.metadataStatus) ?? 2;
+      const incomingRank = METADATA_STATUS_RANK.get(incoming.metadataStatus) ?? 2;
+      if (incomingRank > existingRank) {
+        merged.metadataStatus = incoming.metadataStatus;
+      }
+    }
+  }
+
+  for (const [key, val] of Object.entries(incoming)) {
+    if (merged[key] === undefined && val !== undefined) {
+      merged[key] = Array.isArray(val) ? [...val] : val;
+    }
+  }
+
+  return merged;
+}
+
+/**
+ * Deterministically deduplicate diagnostics without discarding operation
+ * attribution (`operationIds` are merged via sorted unique union, and the
+ * earliest `operationIndex` is preserved). Compatible `details` fields such as
+ * `properties`, `existingStateAttrs`, `variables`, `firstOperationIndex`, and
+ * `metadataStatus` are merged deterministically.
+ */
+function deduplicateDiagnostics(diagnostics) {
+  const byKey = new Map();
+  const out = [];
+
+  for (const diag of diagnostics) {
+    const scope = diag.scope ?? (diag.targetId ? 'target' : '');
+    const prop = diag.property ?? diag.details?.property ?? '';
+    const attr = diag.attribute ?? diag.details?.attribute ?? '';
+    const variable = diag.variable ?? diag.details?.variable ?? '';
+    const key = [
+      diag.level,
+      diag.code,
+      scope,
+      diag.targetId ?? '',
+      prop,
+      attr,
+      variable,
+    ].join('|');
+
+    const existing = byKey.get(key);
+    if (!existing) {
+      const copy = { ...diag };
+      if (Array.isArray(diag.operationIds)) {
+        copy.operationIds = sortUniqueStrings(diag.operationIds);
+      }
+      if (isPlainObject(diag.details)) {
+        copy.details = cloneDiagnosticDetails(diag.details);
+      }
+      byKey.set(key, copy);
+      out.push(copy);
+      continue;
+    }
+
+    if (
+      typeof diag.operationIndex === 'number' &&
+      (typeof existing.operationIndex !== 'number' || diag.operationIndex < existing.operationIndex)
+    ) {
+      existing.operationIndex = diag.operationIndex;
+    }
+
+    if (Array.isArray(diag.operationIds) || Array.isArray(existing.operationIds)) {
+      existing.operationIds = sortUniqueStrings([
+        ...(Array.isArray(existing.operationIds) ? existing.operationIds : []),
+        ...(Array.isArray(diag.operationIds) ? diag.operationIds : []),
+      ]);
+    }
+
+    if (existing.requiresRuntimeVerification !== true && diag.requiresRuntimeVerification === true) {
+      existing.requiresRuntimeVerification = true;
+    }
+    if (!existing.referencedVariable && diag.referencedVariable) {
+      existing.referencedVariable = diag.referencedVariable;
+    }
+    if (!existing.cycleKind && diag.cycleKind) {
+      existing.cycleKind = diag.cycleKind;
+    }
+    if (!existing.evidenceStatus && diag.evidenceStatus) {
+      existing.evidenceStatus = diag.evidenceStatus;
+    }
+    if (!hasOwn(existing, 'targetTier') && hasOwn(diag, 'targetTier') && diag.targetTier !== undefined) {
+      existing.targetTier = diag.targetTier;
+    }
+    if (isPlainObject(diag.details)) {
+      existing.details = mergeDiagnosticDetails(existing.details, diag.details);
+    }
+  }
+
+  return out;
+}
+
 /**
  * Compile a validated transformation plan into executable instructions
  *
  * @param {Object} plan - Validated transformation plan (from AI planner)
  * @param {Object} blueprint - Page blueprint from inspection
+ * @param {Object} [options={}] - Optional internal test seam (never read from plan/blueprint)
  * @returns {CompileResult} Compilation result with instructions and diagnostics
  */
-export function compilePlan(plan, blueprint) {
+export function compilePlan(plan, blueprint, options = {}) {
   const diagnostics = [];
   const instructions = [];
   let operationOrder = 0;
@@ -578,11 +1127,14 @@ export function compilePlan(plan, blueprint) {
           operationIndex: i,
           details: { availableCount: Object.keys(blueprint.nodes).length }
         });
-      } else if (targetNode.p) {
+      } else if (hasOwn(targetNode, 'p') && targetNode.p !== null) {
+        const isKnownReason = typeof targetNode.p === 'string' && isValidProtectValue(targetNode.p);
         opDiagnostics.push({
           level: 'error',
-          code: 'PROTECTED_TARGET',
-          message: `Target element "${op.target}" is protected (${targetNode.p}) and cannot be modified`,
+          code: isKnownReason ? 'PROTECTED_TARGET' : 'INVALID_TARGET_PROTECTION',
+          message: isKnownReason
+            ? `Target element "${op.target}" is protected (${targetNode.p}) and cannot be modified`
+            : `Target element "${op.target}" has malformed protection metadata (${String(targetNode.p)}) and cannot be modified`,
           targetId: op.target,
           operationIndex: i,
           details: { protectionReason: targetNode.p }
@@ -863,12 +1415,24 @@ export function compilePlan(plan, blueprint) {
     }
   }
 
-  // 6. Detect conflicts among valid instructions
+  // 6. Preservation policy evaluation (individual, per-target merged, and global variables)
+  const policyDiagnostics = evaluatePreservationPolicies(
+    instructions,
+    compiledGlobal,
+    blueprint,
+    options
+  );
+  diagnostics.push(...policyDiagnostics);
+
+  // 7. Detect conflicts among valid instructions
   const conflictDiagnostics = detectConflicts(instructions);
   diagnostics.push(...conflictDiagnostics);
 
-  // 7. Determine overall success
-  const errorCount = diagnostics.filter(d => d.level === 'error').length;
+  // 8. Deduplicate diagnostics deterministically without losing operation attribution
+  const finalDiagnostics = deduplicateDiagnostics(diagnostics);
+
+  // 9. Determine overall success
+  const errorCount = finalDiagnostics.filter(d => d.level === 'error').length;
   const hasGlobalChanges = Boolean(compiledGlobal.colorScheme) ||
     Boolean(compiledGlobal.cssVariables && Object.keys(compiledGlobal.cssVariables).length > 0);
   const success = (instructions.length > 0 || hasGlobalChanges) && errorCount === 0;
@@ -877,7 +1441,7 @@ export function compilePlan(plan, blueprint) {
     success,
     instructions,
     global: compiledGlobal,
-    diagnostics,
+    diagnostics: finalDiagnostics,
     blueprintMetadata: extractBlueprintMetadata(blueprint)
   };
 }

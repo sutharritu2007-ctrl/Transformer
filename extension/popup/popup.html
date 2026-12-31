@@ -11,46 +11,68 @@
 
 </head>
 <body>
-    <header>
-        <p id="heading">
-            Transform Your page
-        </p>
-     </header>
-     <section id="main-section">
-         <p id="desc">
-            I want this website to look like...
-        </p>
-        <input type="text" id="prompt" placeholder="e.g., modern dark dashboard with sidebar">
-        <br>
-        <button id="submit" disabled>Transform</button>
-        <button id="inspect">Inspect Page</button>
-        <button id="download" disabled>Download JSON</button>
-        <button id="settings-btn" class="secondary">Settings</button>
-        <p id="status" role="status" aria-live="polite">Inspect a page first. Download unlocks after inspection.</p>
-     </section>
+    <div class="glass-backdrop" aria-hidden="true">
+        <div class="glass-env"></div>
+        <div class="glass-refract"></div>
+        <div class="glass-specular"></div>
+        <div class="glass-noise"></div>
+    </div>
 
-     <section id="settings-section" class="hidden">
-        <h3>Settings</h3>
-        <div class="setting-group">
-          <label for="api-key">Gemini API Key</label>
-          <input type="password" id="api-key" placeholder="Enter your Gemini API key">
-          <p class="hint">Development only - stored locally unencrypted. <a href="https://aistudio.google.com/apikey" target="_blank">Get key</a></p>
-          <button id="save-key">Save Key</button>
-          <button id="clear-key" class="secondary">Clear Key</button>
-          <p id="key-status" class="status"></p>
-        </div>
-        <button id="back-btn">Back</button>
-     </section>
+    <div class="popup-shell">
+        <header>
+            <p id="heading">
+                Transform Your page
+            </p>
+        </header>
+        <section id="main-section" class="glass-surface">
+            <p id="desc">
+                I want this website to look like...
+            </p>
+            <div class="mode-selector">
+                <label for="plan-mode">Mode</label>
+                <select id="plan-mode" aria-label="Transformation mode">
+                    <option value="1.0" selected>Visual (V1)</option>
+                    <option value="2.0">Structural (V2)</option>
+                    <option value="mixed">Mixed (V3)</option>
+                </select>
+            </div>
+            <input type="text" id="prompt" placeholder="e.g., modern dark dashboard with sidebar">
+            <button id="submit" disabled>Transform</button>
+            <button id="inspect">Inspect Page</button>
+            <button id="undo-btn" class="secondary" disabled>Undo Last</button>
+            <p id="undo-meta" class="hint undo-meta"></p>
+            <button id="download" disabled>Download JSON</button>
+            <button id="settings-btn" class="secondary">Settings</button>
+            <p id="status" role="status" aria-live="polite">Inspect a page first. Download unlocks after inspection.</p>
+        </section>
 
-     <section id="plan-preview-section" class="hidden">
-        <h3>Transformation Plan Preview</h3>
-        <p id="plan-intent"></p>
-        <p id="plan-summary"></p>
-        <pre id="plan-json" class="plan-json"></pre>
-        <button id="apply-plan">Apply Plan</button>
-        <button id="cancel-plan" class="secondary">Cancel</button>
-     </section>
+        <section id="settings-section" class="glass-surface hidden">
+            <h3>Settings</h3>
+            <div class="setting-group">
+              <label for="api-key">Gemini API Key</label>
+              <input type="password" id="api-key" placeholder="Enter your Gemini API key">
+              <p class="hint">Development only - stored locally unencrypted. <a href="https://aistudio.google.com/apikey" target="_blank">Get key</a></p>
+              <button id="save-key">Save Key</button>
+              <button id="clear-key" class="secondary">Clear Key</button>
+              <p id="key-status" class="status"></p>
+            </div>
+            <button id="back-btn">Back</button>
+        </section>
 
-     <script src="popup.js"></script>
+        <section id="plan-preview-section" class="glass-surface hidden">
+            <h3>Transformation Plan Preview</h3>
+            <p id="plan-intent"></p>
+            <p id="plan-summary"></p>
+            <p id="compile-diagnostics" class="status"></p>
+            <div id="v2-preview-details" class="v2-preview hidden"></div>
+            <pre id="plan-json" class="plan-json"></pre>
+            <p id="preview-status" class="status" role="status" aria-live="polite"></p>
+            <button id="apply-plan" disabled>Apply Plan</button>
+            <button id="cancel-plan" class="secondary">Cancel</button>
+        </section>
+    </div>
+
+    <script src="popup-glass.js"></script>
+    <script src="popup.js"></script>
 </body>
 </html>

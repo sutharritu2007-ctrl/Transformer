@@ -21,6 +21,7 @@ import { measure } from './geometry.js';
 import { createStyleTable, collectStyle } from './style.js';
 import { annotate } from './semantics.js';
 import { serialize, toPlannerView } from './serialize.js';
+import { computeSubtreeTiersFromRecords } from './target-tier.js';
 
 // A hidden subtree this big gets a warning (smaller ones are just recorded).
 const HIDDEN_SUBTREE_WARN_MIN = 20;
@@ -460,6 +461,131 @@ export function inspect({
   const result = traverse(root, { registry, maxNodes, maxDepth, maxMs, sample, fold, onRecord: enrich });
   const inferred = inferBlueprint(result.records);
 
+  // Extract minimal live-DOM facts once for trusted post-order target classification.
+  // Failed reads stay `null` (unknown) with `evidenceError: true`, never silently coerced to `false`.
+  // Never stores DOM references inside registry metadata or the planner-facing blueprint.
+  const liveFactsById = {};
+  for (const rec of result.records) {
+    const el = rec.el;
+    if (!el || typeof el.getAttribute !== 'function') {
+      liveFactsById[rec.id] = {
+        hasOwnText: null,
+        hasAriaHidden: null,
+        hasEmptyAlt: null,
+        hasPresentationRole: null,
+        isSequentiallyFocusable: null,
+        hasExplicitTabindex: null,
+        svgHasTitle: null,
+        svgHasDesc: null,
+        svgHasInteractiveDescendant: null,
+        svgHasFocusableDescendant: null,
+        svgHasContent: null,
+        evidenceError: true,
+      };
+      continue;
+    }
+
+    const facts = {
+      hasOwnText: null,
+      hasAriaHidden: null,
+      hasEmptyAlt: null,
+      hasPresentationRole: null,
+      isSequentiallyFocusable: null,
+      hasExplicitTabindex: null,
+      svgHasTitle: null,
+      svgHasDesc: null,
+      svgHasInteractiveDescendant: null,
+      svgHasFocusableDescendant: null,
+      svgHasContent: null,
+      evidenceError: false,
+    };
+
+    try {
+      const rawRole = (el.getAttribute('role') || '').trim().split(/\s+/)[0].toLowerCase();
+      facts.hasPresentationRole = rawRole === 'presentation' || rawRole === 'none';
+      facts.hasAriaHidden = el.getAttribute('aria-hidden') === 'true';
+    } catch (_) {
+      facts.evidenceError = true;
+    }
+
+    try {
+      let ownTextFound = Boolean((rec.tl || 0) > 0 || (rec.tx && rec.tx.trim().length > 0));
+      if (!ownTextFound) {
+        if (rec.protect || rec.tag === 'textarea') {
+          ownTextFound = null; // Withheld by privacy gate; do not substitute false.
+        } else if (el.childNodes) {
+          for (const childNode of el.childNodes) {
+            if (childNode.nodeType === 3 && childNode.nodeValue && childNode.nodeValue.trim().length > 0) {
+              ownTextFound = true;
+              break;
+            }
+          }
+        }
+      }
+      facts.hasOwnText = ownTextFound;
+    } catch (_) {
+      facts.hasOwnText = null;
+      facts.evidenceError = true;
+    }
+
+    try {
+      if (rec.tag === 'img') {
+        facts.hasEmptyAlt = el.hasAttribute('alt') && el.getAttribute('alt') === '';
+      } else {
+        facts.hasEmptyAlt = false;
+      }
+    } catch (_) {
+      facts.hasEmptyAlt = null;
+      facts.evidenceError = true;
+    }
+
+    try {
+      facts.hasExplicitTabindex = el.hasAttribute('tabindex');
+      facts.isSequentiallyFocusable = typeof el.tabIndex === 'number' ? el.tabIndex >= 0 : null;
+      if (facts.isSequentiallyFocusable === null) {
+        facts.evidenceError = true;
+      }
+    } catch (_) {
+      facts.hasExplicitTabindex = null;
+      facts.isSequentiallyFocusable = null;
+      facts.evidenceError = true;
+    }
+
+    if (rec.tag === 'svg') {
+      try {
+        if (typeof el.querySelector === 'function') {
+          facts.svgHasTitle = el.querySelector('title') !== null;
+          facts.svgHasDesc = el.querySelector('desc') !== null;
+          facts.svgHasInteractiveDescendant =
+            el.querySelector('a[href], a[xlink\\:href], button, input, select, textarea, [role="button"], [role="link"]') !== null;
+          facts.svgHasFocusableDescendant = el.querySelector('[tabindex]') !== null;
+          const svgText = typeof el.textContent === 'string' ? el.textContent.trim() : '';
+          facts.svgHasContent =
+            svgText.length > 0 || el.querySelector('text, foreignObject, image') !== null;
+        } else {
+          facts.evidenceError = true;
+        }
+      } catch (_) {
+        facts.svgHasTitle = null;
+        facts.svgHasDesc = null;
+        facts.svgHasInteractiveDescendant = null;
+        facts.svgHasFocusableDescendant = null;
+        facts.svgHasContent = null;
+        facts.evidenceError = true;
+      }
+    }
+
+    liveFactsById[rec.id] = facts;
+  }
+
+  const targetMeta = computeSubtreeTiersFromRecords(result.records, liveFactsById);
+  for (const rec of result.records) {
+    if (Object.prototype.hasOwnProperty.call(targetMeta, rec.id)) {
+      registry.setMeta(rec.id, targetMeta[rec.id]);
+    }
+  }
+
+  // Planner-facing blueprint never carries `targetMeta`.
   const blueprint = serialize({
     records: result.records,
     stats: result.stats,
@@ -477,7 +603,8 @@ export function inspect({
   blueprint.diag.bytes = bytes;
   blueprint.diag.totalMs = Math.round((performance.now() - t0) * 10) / 10;
 
-  return { blueprint, registry };
+  // Return trusted `targetMeta` as a separate frozen sibling, never attached to `blueprint`.
+  return { blueprint, registry, targetMeta };
 }
 
 export { toPlannerView };

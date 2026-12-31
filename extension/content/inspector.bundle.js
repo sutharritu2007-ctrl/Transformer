@@ -24,11 +24,542 @@ var TransformerInspector = (() => {
     toPlannerView: () => toPlannerView
   });
 
+  // Architecture/target-tier.js
+  var TARGET_TIERS = Object.freeze({
+    INTERACTIVE: "interactive",
+    CONTENT_BEARING: "content-bearing",
+    STRUCTURAL_CONTAINER: "structural-container",
+    DECORATIVE: "decorative"
+  });
+  var TARGET_TIER_LIST = Object.freeze(Object.values(TARGET_TIERS));
+  var INTERNAL_VALID_TARGET_TIERS = new Set(TARGET_TIER_LIST);
+  var PROTECT_VALUE_LIST = Object.freeze(["frame", "editable", "sensitive"]);
+  var VALID_PROTECT_VALUES = new Set(PROTECT_VALUE_LIST);
+  var FORBIDDEN_KEYS = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype", "el"]);
+  var HAS_OWN = Object.prototype.hasOwnProperty;
+  var MERGE_RANK = /* @__PURE__ */ new Map([
+    [TARGET_TIERS.DECORATIVE, 0],
+    [null, 1],
+    [TARGET_TIERS.STRUCTURAL_CONTAINER, 2],
+    [TARGET_TIERS.CONTENT_BEARING, 3],
+    [TARGET_TIERS.INTERACTIVE, 4]
+  ]);
+  var INTERACTIVE_TAGS = /* @__PURE__ */ new Set([
+    "button",
+    "input",
+    "select",
+    "textarea",
+    "summary",
+    "label",
+    "details",
+    "option",
+    "optgroup",
+    "area"
+  ]);
+  var INTERACTIVE_ROLES = /* @__PURE__ */ new Set([
+    "button",
+    "link",
+    "checkbox",
+    "radio",
+    "switch",
+    "tab",
+    "menuitem",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "option",
+    "slider",
+    "spinbutton",
+    "combobox",
+    "textbox",
+    "searchbox",
+    "listbox",
+    "gridcell"
+  ]);
+  var CONTENT_TAGS = /* @__PURE__ */ new Set([
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "p",
+    "li",
+    "dt",
+    "dd",
+    "blockquote",
+    "pre",
+    "code",
+    "figcaption",
+    "caption",
+    "th",
+    "td",
+    "img",
+    "picture",
+    "video",
+    "audio",
+    "canvas",
+    "svg",
+    "iframe",
+    "frame",
+    "object",
+    "embed",
+    "math",
+    "map",
+    "table",
+    "time",
+    "address",
+    "legend"
+  ]);
+  var CONTENT_ROLES = /* @__PURE__ */ new Set([
+    "heading",
+    "img",
+    "figure",
+    "document",
+    "article",
+    "listitem",
+    "term",
+    "definition",
+    "cell",
+    "rowheader",
+    "columnheader",
+    "alert",
+    "status",
+    "log",
+    "marquee",
+    "timer"
+  ]);
+  var STRUCTURAL_TAGS = /* @__PURE__ */ new Set([
+    "body",
+    "main",
+    "header",
+    "footer",
+    "nav",
+    "aside",
+    "section",
+    "article",
+    "form",
+    "fieldset",
+    "dialog",
+    "ul",
+    "ol",
+    "dl",
+    "thead",
+    "tbody",
+    "tfoot",
+    "tr",
+    "figure"
+  ]);
+  var STRUCTURAL_ROLES = /* @__PURE__ */ new Set([
+    "banner",
+    "navigation",
+    "main",
+    "complementary",
+    "contentinfo",
+    "region",
+    "form",
+    "search",
+    "dialog",
+    "alertdialog",
+    "article",
+    "list",
+    "menu",
+    "menubar",
+    "tablist",
+    "tabpanel",
+    "toolbar",
+    "tree",
+    "grid",
+    "feed",
+    "application",
+    "group"
+  ]);
+  var OPAQUE_MEDIA_TAGS = /* @__PURE__ */ new Set([
+    "svg",
+    "canvas",
+    "video",
+    "audio",
+    "object",
+    "embed",
+    "select",
+    "datalist",
+    "math"
+  ]);
+  var ALLOWED_META_KEYS = /* @__PURE__ */ new Set([
+    "tier",
+    "hasOwnText",
+    "hasInteractiveDescendant",
+    "hasContentDescendant",
+    "isAccessibilityHidden",
+    "isExplicitlyDecorative",
+    "protect",
+    "complete"
+  ]);
+  var NODE_ID_RE = /^e\d+$/;
+  function isStrictPlainObject(value) {
+    if (typeof value !== "object" || value === null || Array.isArray(value)) {
+      return false;
+    }
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+  }
+  function hasOwn(obj, key) {
+    return HAS_OWN.call(obj, key);
+  }
+  function isValidNodeId(id) {
+    return typeof id === "string" && NODE_ID_RE.test(id);
+  }
+  function isValidNonNegativeInt(value) {
+    return typeof value === "number" && Number.isInteger(value) && value >= 0;
+  }
+  function readProtectField(obj, key, allowAbsent) {
+    if (!hasOwn(obj, key)) {
+      return allowAbsent ? { protect: null, protectUnknown: false } : { protect: null, protectUnknown: true };
+    }
+    const value = obj[key];
+    if (value === null) {
+      return { protect: null, protectUnknown: false };
+    }
+    if (typeof value === "string" && VALID_PROTECT_VALUES.has(value)) {
+      return { protect: value, protectUnknown: false };
+    }
+    return { protect: null, protectUnknown: true };
+  }
+  function isValidTargetTier(tier) {
+    return typeof tier === "string" && INTERNAL_VALID_TARGET_TIERS.has(tier);
+  }
+  function validateTargetMeta(meta) {
+    if (!isStrictPlainObject(meta)) {
+      return { valid: false, error: "Target metadata must be a plain object" };
+    }
+    for (const key of Object.keys(meta)) {
+      if (FORBIDDEN_KEYS.has(key)) {
+        return { valid: false, error: `Forbidden metadata key "${key}"` };
+      }
+      if (!ALLOWED_META_KEYS.has(key)) {
+        return { valid: false, error: `Unexpected metadata key "${key}"` };
+      }
+    }
+    if (!hasOwn(meta, "tier") || meta.tier !== null && !isValidTargetTier(meta.tier)) {
+      return { valid: false, error: `Invalid target tier "${String(meta.tier)}"` };
+    }
+    for (const boolKey of [
+      "hasOwnText",
+      "hasInteractiveDescendant",
+      "hasContentDescendant",
+      "isAccessibilityHidden",
+      "isExplicitlyDecorative",
+      "complete"
+    ]) {
+      if (!hasOwn(meta, boolKey) || typeof meta[boolKey] !== "boolean") {
+        return { valid: false, error: `Metadata field "${boolKey}" must be a boolean` };
+      }
+    }
+    if (!hasOwn(meta, "protect") || meta.protect !== null && (typeof meta.protect !== "string" || !VALID_PROTECT_VALUES.has(meta.protect))) {
+      return { valid: false, error: `Invalid metadata protect value "${String(meta.protect)}"` };
+    }
+    if (meta.tier === TARGET_TIERS.DECORATIVE) {
+      if (!meta.complete) {
+        return { valid: false, error: "Decorative tier requires complete === true" };
+      }
+      if (!meta.isExplicitlyDecorative) {
+        return { valid: false, error: "Decorative tier requires isExplicitlyDecorative === true" };
+      }
+      if (meta.hasOwnText) {
+        return { valid: false, error: "Decorative tier cannot have hasOwnText === true" };
+      }
+      if (meta.hasContentDescendant) {
+        return { valid: false, error: "Decorative tier cannot have hasContentDescendant === true" };
+      }
+      if (meta.hasInteractiveDescendant) {
+        return { valid: false, error: "Decorative tier cannot have hasInteractiveDescendant === true" };
+      }
+      if (meta.protect !== null) {
+        return { valid: false, error: "Decorative tier cannot be protected" };
+      }
+    }
+    if (meta.protect !== null && meta.tier !== TARGET_TIERS.INTERACTIVE && meta.tier !== null) {
+      return { valid: false, error: `Protected metadata (${meta.protect}) must have tier "interactive" or null` };
+    }
+    if (meta.isExplicitlyDecorative && meta.protect !== null) {
+      return { valid: false, error: "Protected metadata cannot claim isExplicitlyDecorative === true" };
+    }
+    if (meta.isExplicitlyDecorative && meta.hasOwnText) {
+      return { valid: false, error: "Metadata with own text cannot claim isExplicitlyDecorative === true" };
+    }
+    if (meta.isExplicitlyDecorative && meta.hasContentDescendant) {
+      return { valid: false, error: "Metadata with content descendants cannot claim isExplicitlyDecorative === true" };
+    }
+    if (meta.isExplicitlyDecorative && meta.hasInteractiveDescendant) {
+      return { valid: false, error: "Metadata with interactive descendants cannot claim isExplicitlyDecorative === true" };
+    }
+    return { valid: true };
+  }
+  function freezeTargetMeta(meta) {
+    const check = validateTargetMeta(meta);
+    if (!check.valid) {
+      throw new TypeError(`freezeTargetMeta(): invalid target metadata - ${check.error}`);
+    }
+    return Object.freeze({
+      tier: meta.tier,
+      hasOwnText: meta.hasOwnText,
+      hasInteractiveDescendant: meta.hasInteractiveDescendant,
+      hasContentDescendant: meta.hasContentDescendant,
+      isAccessibilityHidden: meta.isAccessibilityHidden,
+      isExplicitlyDecorative: meta.isExplicitlyDecorative,
+      protect: meta.protect,
+      complete: meta.complete
+    });
+  }
+  function analyzeRecordGraph(byId, allRecordsById, collapsedRecordIds) {
+    const parentIdsByChild = /* @__PURE__ */ new Map();
+    const duplicateChildParentIds = /* @__PURE__ */ new Set();
+    for (const [parentId, recs] of allRecordsById.entries()) {
+      for (const rec of recs) {
+        if (!hasOwn(rec, "children") || !Array.isArray(rec.children)) continue;
+        const seen = /* @__PURE__ */ new Set();
+        for (const childId of rec.children) {
+          if (!isValidNodeId(childId)) continue;
+          if (seen.has(childId)) {
+            duplicateChildParentIds.add(parentId);
+          } else {
+            seen.add(childId);
+          }
+          if (!byId.has(childId)) continue;
+          let parents = parentIdsByChild.get(childId);
+          if (!parents) {
+            parents = /* @__PURE__ */ new Set();
+            parentIdsByChild.set(childId, parents);
+          }
+          parents.add(parentId);
+        }
+      }
+    }
+    const multiParentIds = /* @__PURE__ */ new Set();
+    for (const [childId, parents] of parentIdsByChild.entries()) {
+      if (parents.size > 1) multiParentIds.add(childId);
+    }
+    const hasCollapsedAncestorIds = /* @__PURE__ */ new Set();
+    const queue = [...collapsedRecordIds];
+    const visited = new Set(collapsedRecordIds);
+    let head = 0;
+    while (head < queue.length) {
+      const curId = queue[head++];
+      const curRecs = allRecordsById.get(curId);
+      if (!curRecs) continue;
+      for (const curRec of curRecs) {
+        if (!hasOwn(curRec, "children") || !Array.isArray(curRec.children)) continue;
+        for (const childId of curRec.children) {
+          if (!isValidNodeId(childId) || !byId.has(childId)) continue;
+          if (childId !== curId) {
+            hasCollapsedAncestorIds.add(childId);
+          }
+          if (!visited.has(childId)) {
+            visited.add(childId);
+            queue.push(childId);
+          }
+        }
+      }
+    }
+    const allChildrenById = /* @__PURE__ */ new Map();
+    for (const [id, recs] of allRecordsById.entries()) {
+      const childSet = /* @__PURE__ */ new Set();
+      for (const rec of recs) {
+        if (!hasOwn(rec, "children") || !Array.isArray(rec.children)) continue;
+        for (const cid of rec.children) {
+          if (isValidNodeId(cid) && byId.has(cid)) {
+            childSet.add(cid);
+          }
+        }
+      }
+      allChildrenById.set(id, [...childSet]);
+    }
+    const WHITE = 0;
+    const GRAY = 1;
+    const BLACK = 2;
+    const color = /* @__PURE__ */ new Map();
+    const inCycleIds = /* @__PURE__ */ new Set();
+    for (const startId of byId.keys()) {
+      if ((color.get(startId) || WHITE) !== WHITE) continue;
+      const stack = [{ id: startId, nextIdx: 0 }];
+      const path = [startId];
+      color.set(startId, GRAY);
+      while (stack.length > 0) {
+        const frame = stack[stack.length - 1];
+        const children = allChildrenById.get(frame.id) || [];
+        if (frame.nextIdx < children.length) {
+          const cid = children[frame.nextIdx++];
+          const cColor = color.get(cid) || WHITE;
+          if (cColor === GRAY) {
+            const cycleStart = path.lastIndexOf(cid);
+            if (cycleStart >= 0) {
+              for (let k = cycleStart; k < path.length; k++) {
+                inCycleIds.add(path[k]);
+              }
+            } else {
+              inCycleIds.add(frame.id);
+              inCycleIds.add(cid);
+            }
+          } else if (cColor === WHITE) {
+            color.set(cid, GRAY);
+            path.push(cid);
+            stack.push({ id: cid, nextIdx: 0 });
+          }
+        } else {
+          color.set(frame.id, BLACK);
+          stack.pop();
+          path.pop();
+        }
+      }
+    }
+    return {
+      hasCollapsedAncestorIds,
+      multiParentIds,
+      inCycleIds,
+      duplicateChildParentIds
+    };
+  }
+  function computeSubtreeTiersFromRecords(records, liveFactsById = null) {
+    const result = {};
+    if (!Array.isArray(records) || records.length === 0) {
+      return Object.freeze(result);
+    }
+    const byId = /* @__PURE__ */ new Map();
+    const allRecordsById = /* @__PURE__ */ new Map();
+    const duplicateIds = /* @__PURE__ */ new Set();
+    const collapsedRecordIds = /* @__PURE__ */ new Set();
+    for (const rec of records) {
+      if (isStrictPlainObject(rec) && isValidNodeId(rec.id)) {
+        if (byId.has(rec.id)) {
+          duplicateIds.add(rec.id);
+        }
+        let occurrences = allRecordsById.get(rec.id);
+        if (!occurrences) {
+          occurrences = [];
+          allRecordsById.set(rec.id, occurrences);
+        }
+        occurrences.push(rec);
+        if (!hasOwn(rec, "collapsed") || rec.collapsed !== false) {
+          collapsedRecordIds.add(rec.id);
+        }
+        byId.set(rec.id, rec);
+      }
+    }
+    const {
+      hasCollapsedAncestorIds,
+      multiParentIds,
+      inCycleIds,
+      duplicateChildParentIds
+    } = analyzeRecordGraph(byId, allRecordsById, collapsedRecordIds);
+    const ordered = [...byId.values()].sort((a, b) => {
+      const da = isValidNonNegativeInt(a.depth) ? a.depth : -1;
+      const db = isValidNonNegativeInt(b.depth) ? b.depth : -1;
+      return db - da;
+    });
+    for (const rec of ordered) {
+      const id = rec.id;
+      const tag = typeof rec.tag === "string" ? rec.tag.trim().toLowerCase() : "";
+      const role = typeof rec.role === "string" ? rec.role.trim().toLowerCase() : "";
+      const facts = isStrictPlainObject(liveFactsById) && hasOwn(liveFactsById, id) && isStrictPlainObject(liveFactsById[id]) ? liveFactsById[id] : null;
+      const evidenceError = Boolean(facts?.evidenceError === true);
+      const hasValidChildrenArray = hasOwn(rec, "children") && Array.isArray(rec.children);
+      const childIds = hasValidChildrenArray ? rec.children : [];
+      const { protect, protectUnknown } = readProtectField(rec, "protect", false);
+      const hasOwnText = Boolean(
+        facts?.hasOwnText === true || typeof rec.tx === "string" && rec.tx.trim().length > 0 || typeof rec.tl === "number" && rec.tl > 0
+      );
+      const hasAccessibleName = typeof rec.n === "string" && rec.n.trim().length > 0;
+      const isPresentationRole = role === "presentation" || role === "none" || facts?.hasPresentationRole === true;
+      const isAccessibilityHidden = Boolean(
+        facts?.hasAriaHidden === true || isPresentationRole
+      );
+      const ownInteractive = Boolean(
+        rec.ik || INTERACTIVE_TAGS.has(tag) || INTERACTIVE_ROLES.has(role) || facts?.isSequentiallyFocusable === true || facts?.hasExplicitTabindex === true || protect !== null
+      );
+      const svgIsMeaningful = tag === "svg" && (facts?.svgHasTitle !== false || facts?.svgHasDesc !== false || facts?.svgHasInteractiveDescendant !== false || facts?.svgHasFocusableDescendant !== false || facts?.svgHasContent !== false);
+      const isExplicitlyDecorative = false;
+      const ownContent = Boolean(
+        hasOwnText || hasAccessibleName || CONTENT_TAGS.has(tag) || CONTENT_ROLES.has(role) || svgIsMeaningful
+      );
+      const omittedIncomplete = !hasOwn(rec, "omitted") || !isValidNonNegativeInt(rec.omitted) || rec.omitted > 0;
+      const repeatedIncomplete = !hasOwn(rec, "repeated") || !isValidNonNegativeInt(rec.repeated) || rec.repeated > 0;
+      const shadowIncomplete = !hasOwn(rec, "shadow") || rec.shadow !== null;
+      const hiddenSubtreeIncomplete = hasOwn(rec, "hiddenSubtree") && rec.hiddenSubtree !== false || hasOwn(rec, "opacityHidden") && rec.opacityHidden !== false;
+      const visIncomplete = hasOwn(rec, "vis") && rec.vis !== "visible";
+      const descendIncomplete = !hasOwn(rec, "descend") || rec.descend !== true;
+      const collapsedIncomplete = !hasOwn(rec, "collapsed") || rec.collapsed !== false;
+      const droppedIncomplete = !hasOwn(rec, "drop") || rec.drop !== false;
+      const depthIncomplete = !hasOwn(rec, "depth") || !isValidNonNegativeInt(rec.depth);
+      const tagIncomplete = tag.length === 0;
+      const hasIncompleteSubtreeFlags = Boolean(
+        duplicateIds.has(id) || duplicateChildParentIds.has(id) || multiParentIds.has(id) || inCycleIds.has(id) || hasCollapsedAncestorIds.has(id) || tagIncomplete || depthIncomplete || protectUnknown || !hasValidChildrenArray || omittedIncomplete || repeatedIncomplete || shadowIncomplete || hiddenSubtreeIncomplete || visIncomplete || descendIncomplete || OPAQUE_MEDIA_TAGS.has(tag) || collapsedIncomplete || droppedIncomplete
+      );
+      const evidenceUnknown = Boolean(
+        evidenceError || facts === null || typeof facts.hasOwnText !== "boolean" || typeof facts.hasAriaHidden !== "boolean" || typeof facts.hasPresentationRole !== "boolean" || typeof facts.hasEmptyAlt !== "boolean" || typeof facts.isSequentiallyFocusable !== "boolean" || typeof facts.hasExplicitTabindex !== "boolean"
+      );
+      let hasInteractiveDescendant = Boolean(
+        tag === "svg" && (facts?.svgHasInteractiveDescendant === true || facts?.svgHasFocusableDescendant === true)
+      );
+      let hasContentDescendant = Boolean(
+        tag === "svg" && (facts?.svgHasTitle === true || facts?.svgHasDesc === true || facts?.svgHasContent === true)
+      );
+      let hasProtectedDescendant = false;
+      let anyChildIncomplete = false;
+      for (const childId of childIds) {
+        if (!isValidNodeId(childId) || childId === id) {
+          anyChildIncomplete = true;
+          continue;
+        }
+        const childMeta = hasOwn(result, childId) ? result[childId] : null;
+        if (!childMeta) {
+          anyChildIncomplete = true;
+          continue;
+        }
+        if (childMeta.tier === TARGET_TIERS.INTERACTIVE || childMeta.hasInteractiveDescendant) {
+          hasInteractiveDescendant = true;
+        }
+        if (childMeta.tier === TARGET_TIERS.CONTENT_BEARING || childMeta.hasContentDescendant) {
+          hasContentDescendant = true;
+        }
+        if (childMeta.protect !== null) {
+          hasProtectedDescendant = true;
+        }
+        if (!childMeta.complete) {
+          anyChildIncomplete = true;
+        }
+      }
+      const complete = !hasIncompleteSubtreeFlags && !anyChildIncomplete && !evidenceUnknown;
+      let tier = null;
+      if (ownInteractive) {
+        tier = TARGET_TIERS.INTERACTIVE;
+      } else if (ownContent) {
+        tier = TARGET_TIERS.CONTENT_BEARING;
+      } else if (hasInteractiveDescendant || hasContentDescendant || hasProtectedDescendant || childIds.length > 0 || STRUCTURAL_TAGS.has(tag) || STRUCTURAL_ROLES.has(role) || omittedIncomplete || repeatedIncomplete || shadowIncomplete || hiddenSubtreeIncomplete || collapsedIncomplete || droppedIncomplete || !hasValidChildrenArray) {
+        tier = TARGET_TIERS.STRUCTURAL_CONTAINER;
+      } else if (isExplicitlyDecorative && complete && childIds.length === 0 && !hasInteractiveDescendant && !hasContentDescendant && !hasProtectedDescendant && protect === null) {
+        tier = TARGET_TIERS.DECORATIVE;
+      } else {
+        tier = null;
+      }
+      result[id] = freezeTargetMeta({
+        tier,
+        hasOwnText,
+        hasInteractiveDescendant,
+        hasContentDescendant,
+        isAccessibilityHidden,
+        isExplicitlyDecorative,
+        protect,
+        complete
+      });
+    }
+    return Object.freeze(result);
+  }
+
   // Architecture/registry.js
   function createRegistry(epoch) {
     let counter = 0;
     const idByElement = /* @__PURE__ */ new WeakMap();
     const refById = /* @__PURE__ */ new Map();
+    const metaById = /* @__PURE__ */ new Map();
     return {
       epoch,
       /** Give an element an ID (or return the one it already has). */
@@ -47,6 +578,32 @@ var TransformerInspector = (() => {
       /** The real element for an ID, or null if it is gone or unknown. */
       resolve(id) {
         return refById.get(id)?.deref() ?? null;
+      },
+      /**
+       * Write-once storage for validated inspection-time target metadata.
+       * Rejects unknown IDs, duplicate writes, DOM references, and invalid shapes.
+       */
+      setMeta(id, meta) {
+        if (typeof id !== "string" || !refById.has(id)) {
+          throw new Error(`registry.setMeta(): unknown element ID "${String(id)}"`);
+        }
+        if (metaById.has(id)) {
+          throw new Error(`registry.setMeta(): metadata for "${id}" is already set (write-once)`);
+        }
+        const check = validateTargetMeta(meta);
+        if (!check.valid) {
+          throw new Error(`registry.setMeta(): invalid metadata for "${id}" - ${check.error}`);
+        }
+        metaById.set(id, freezeTargetMeta(meta));
+      },
+      /**
+       * Return a frozen defensive copy of target metadata for an ID, or null if absent.
+       * Never exposes the mutable internal Map or DOM references.
+       */
+      getMeta(id) {
+        if (typeof id !== "string") return null;
+        const entry = metaById.get(id);
+        return entry ? freezeTargetMeta(entry) : null;
       },
       get size() {
         return counter;
@@ -697,7 +1254,7 @@ var TransformerInspector = (() => {
       regions: regionsFiltered.slice(0, 8).map((r) => ({ id: r.id, role: r.role, kind: r.kind, conf: r.conf, bg: r.bg })),
       groups: (normalizedInferred.groups || []).slice(0, 8).map((g) => ({ id: g.id, kind: g.kind, count: g.count, conf: g.conf, parent: g.parent }))
     };
-    return {
+    const blueprint = {
       v: "0.1",
       meta,
       limits: {
@@ -719,9 +1276,10 @@ var TransformerInspector = (() => {
       },
       diag: { stats, timersMs, styleCount: styles.size, bytes: 0, totalMs: 0 }
     };
+    return blueprint;
   }
   function toPlannerView(blueprint) {
-    const { diag, ...rest } = blueprint;
+    const { diag, targetMeta, ...rest } = blueprint;
     return rest;
   }
 
@@ -1093,6 +1651,116 @@ var TransformerInspector = (() => {
     };
     const result = traverse(root, { registry, maxNodes, maxDepth, maxMs, sample, fold, onRecord: enrich });
     const inferred = inferBlueprint(result.records);
+    const liveFactsById = {};
+    for (const rec of result.records) {
+      const el = rec.el;
+      if (!el || typeof el.getAttribute !== "function") {
+        liveFactsById[rec.id] = {
+          hasOwnText: null,
+          hasAriaHidden: null,
+          hasEmptyAlt: null,
+          hasPresentationRole: null,
+          isSequentiallyFocusable: null,
+          hasExplicitTabindex: null,
+          svgHasTitle: null,
+          svgHasDesc: null,
+          svgHasInteractiveDescendant: null,
+          svgHasFocusableDescendant: null,
+          svgHasContent: null,
+          evidenceError: true
+        };
+        continue;
+      }
+      const facts = {
+        hasOwnText: null,
+        hasAriaHidden: null,
+        hasEmptyAlt: null,
+        hasPresentationRole: null,
+        isSequentiallyFocusable: null,
+        hasExplicitTabindex: null,
+        svgHasTitle: null,
+        svgHasDesc: null,
+        svgHasInteractiveDescendant: null,
+        svgHasFocusableDescendant: null,
+        svgHasContent: null,
+        evidenceError: false
+      };
+      try {
+        const rawRole = (el.getAttribute("role") || "").trim().split(/\s+/)[0].toLowerCase();
+        facts.hasPresentationRole = rawRole === "presentation" || rawRole === "none";
+        facts.hasAriaHidden = el.getAttribute("aria-hidden") === "true";
+      } catch (_) {
+        facts.evidenceError = true;
+      }
+      try {
+        let ownTextFound = Boolean((rec.tl || 0) > 0 || rec.tx && rec.tx.trim().length > 0);
+        if (!ownTextFound) {
+          if (rec.protect || rec.tag === "textarea") {
+            ownTextFound = null;
+          } else if (el.childNodes) {
+            for (const childNode of el.childNodes) {
+              if (childNode.nodeType === 3 && childNode.nodeValue && childNode.nodeValue.trim().length > 0) {
+                ownTextFound = true;
+                break;
+              }
+            }
+          }
+        }
+        facts.hasOwnText = ownTextFound;
+      } catch (_) {
+        facts.hasOwnText = null;
+        facts.evidenceError = true;
+      }
+      try {
+        if (rec.tag === "img") {
+          facts.hasEmptyAlt = el.hasAttribute("alt") && el.getAttribute("alt") === "";
+        } else {
+          facts.hasEmptyAlt = false;
+        }
+      } catch (_) {
+        facts.hasEmptyAlt = null;
+        facts.evidenceError = true;
+      }
+      try {
+        facts.hasExplicitTabindex = el.hasAttribute("tabindex");
+        facts.isSequentiallyFocusable = typeof el.tabIndex === "number" ? el.tabIndex >= 0 : null;
+        if (facts.isSequentiallyFocusable === null) {
+          facts.evidenceError = true;
+        }
+      } catch (_) {
+        facts.hasExplicitTabindex = null;
+        facts.isSequentiallyFocusable = null;
+        facts.evidenceError = true;
+      }
+      if (rec.tag === "svg") {
+        try {
+          if (typeof el.querySelector === "function") {
+            facts.svgHasTitle = el.querySelector("title") !== null;
+            facts.svgHasDesc = el.querySelector("desc") !== null;
+            facts.svgHasInteractiveDescendant = el.querySelector('a[href], a[xlink\\:href], button, input, select, textarea, [role="button"], [role="link"]') !== null;
+            facts.svgHasFocusableDescendant = el.querySelector("[tabindex]") !== null;
+            const svgText = typeof el.textContent === "string" ? el.textContent.trim() : "";
+            facts.svgHasContent = svgText.length > 0 || el.querySelector("text, foreignObject, image") !== null;
+          } else {
+            facts.evidenceError = true;
+          }
+        } catch (_) {
+          facts.svgHasTitle = null;
+          facts.svgHasDesc = null;
+          facts.svgHasInteractiveDescendant = null;
+          facts.svgHasFocusableDescendant = null;
+          facts.svgHasContent = null;
+          facts.evidenceError = true;
+        }
+      }
+      liveFactsById[rec.id] = facts;
+    }
+    const targetMeta = computeSubtreeTiersFromRecords(result.records, liveFactsById);
+    for (const rec of result.records) {
+      if (Object.prototype.hasOwnProperty.call(targetMeta, rec.id)) {
+        registry.setMeta(rec.id, targetMeta[rec.id]);
+      }
+    }
     const blueprint = serialize({
       records: result.records,
       stats: result.stats,
@@ -1107,7 +1775,7 @@ var TransformerInspector = (() => {
     const bytes = new TextEncoder().encode(json).length;
     blueprint.diag.bytes = bytes;
     blueprint.diag.totalMs = Math.round((performance.now() - t0) * 10) / 10;
-    return { blueprint, registry };
+    return { blueprint, registry, targetMeta };
   }
   return __toCommonJS(inspect_exports);
 })();

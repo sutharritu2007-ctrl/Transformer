@@ -13,6 +13,16 @@ import {
   createEmptyPlan,
   PLAN_JSON_SCHEMA,
   toGeminiSchema,
+  toGeminiJsonSchema,
+  PLAN_VERSION_V2,
+  V2_OPERATION_TYPES,
+  DEFAULT_V2_EXECUTABLE_OPS,
+  V2_MAX_CONTAINERS,
+  V2_MAX_ADDED_DEPTH,
+  validatePlanV2,
+  validatePlanByVersion,
+  PLAN_V2_JSON_SCHEMA,
+  toGeminiJsonSchemaV2,
 } from './transform-plan.js';
 
 describe('Transform Plan Schema Validation', () => {
@@ -263,7 +273,7 @@ describe('Transform Plan Schema Validation', () => {
     });
 
     it('rejects dangerous or empty global CSS variable values', () => {
-      for (const badValue of ['expression(alert(1))', 'url(javascript:alert(1))', '\\65xpression(alert(1))', 'onclick=alert(1)', '   ']) {
+      for (const badValue of ['expression(alert(1))', 'url(javascript:alert(1))', '\\65xpression(alert(1))', 'ex\\\npression(alert(1))', 'onclick=alert(1)', '   ']) {
         const plan = createEmptyPlan('Test');
         plan.global = { cssVariables: { '--bg': badValue } };
         const result = validatePlan(plan);
@@ -409,6 +419,11 @@ describe('Transform Plan Schema Validation', () => {
       assert.ok(ALLOWED_STYLE_PROPERTIES.has('fontFamily'));
       assert.ok(ALLOWED_STYLE_PROPERTIES.has('fontSize'));
       assert.ok(ALLOWED_STYLE_PROPERTIES.has('lineHeight'));
+    });
+
+    it('includes visual shadow properties including textShadow', () => {
+      assert.ok(ALLOWED_STYLE_PROPERTIES.has('boxShadow'));
+      assert.ok(ALLOWED_STYLE_PROPERTIES.has('textShadow'));
     });
 
     it('excludes dangerous properties', () => {
@@ -605,6 +620,518 @@ describe('Transform Plan Schema Validation', () => {
       }
 
       checkNoUnsupported(geminiSchema);
+    });
+  });
+
+  describe('toGeminiJsonSchema()', () => {
+    it('does not mutate PLAN_JSON_SCHEMA and returns a new object', () => {
+      const before = JSON.stringify(PLAN_JSON_SCHEMA);
+      const jsonSchema = toGeminiJsonSchema();
+
+      assert.notStrictEqual(jsonSchema, PLAN_JSON_SCHEMA);
+      assert.notStrictEqual(jsonSchema.properties.operations, PLAN_JSON_SCHEMA.properties.operations);
+      assert.strictEqual(JSON.stringify(PLAN_JSON_SCHEMA), before);
+    });
+
+    it('preserves additionalProperties for open-ended string maps (style.set, global.cssVariables, setAttr.attrs)', () => {
+      const jsonSchema = toGeminiJsonSchema();
+      const setSchema = jsonSchema.properties.operations.items.properties.set;
+      const cssVarsSchema = jsonSchema.properties.global.properties.cssVariables;
+      const attrsSchema = jsonSchema.properties.operations.items.properties.attrs;
+      const setAttrBranch = attrsSchema.anyOf.find((b) => b.type === 'object');
+      const removeAttrBranch = attrsSchema.anyOf.find((b) => b.type === 'array');
+
+      assert.strictEqual(jsonSchema.additionalProperties, false);
+      assert.strictEqual(jsonSchema.properties.global.additionalProperties, false);
+      assert.deepStrictEqual(setSchema.additionalProperties, { type: 'string' });
+      assert.deepStrictEqual(cssVarsSchema.additionalProperties, { type: 'string' });
+      assert.deepStrictEqual(setAttrBranch.additionalProperties, { type: 'string' });
+      assert.deepStrictEqual(removeAttrBranch, { type: 'array', items: { type: 'string' } });
+    });
+
+    it('converts const to single-value enum and preserves core structural keywords', () => {
+      const jsonSchema = toGeminiJsonSchema();
+
+      assert.ok(!('const' in jsonSchema.properties.version));
+      assert.deepStrictEqual(jsonSchema.properties.version.enum, [PLAN_VERSION]);
+      assert.deepStrictEqual(jsonSchema.required, ['version', 'intent', 'operations']);
+      assert.deepStrictEqual(jsonSchema.properties.operations.items.required, ['op', 'target']);
+      assert.deepStrictEqual(jsonSchema.properties.operations.items.properties.op.enum, Object.values(OPERATION_TYPES));
+      assert.deepStrictEqual(jsonSchema.properties.global.properties.colorScheme.enum, ['light', 'dark', 'light dark', 'auto']);
+    });
+
+    it('removes unsupported counting and regex constraints only from transport schema', () => {
+      const jsonSchema = toGeminiJsonSchema();
+      const banned = ['const', 'minProperties', 'maxProperties', 'minItems', 'maxItems', 'minLength', 'maxLength', 'pattern'];
+
+      function check(node, path = 'root') {
+        if (!node || typeof node !== 'object') return;
+        for (const key of banned) {
+          assert.ok(!(key in node), `found "${key}" at ${path}`);
+        }
+        if (node.type === 'object') {
+          const hasProps = node.properties && Object.keys(node.properties).length > 0;
+          const hasAdditional = 'additionalProperties' in node;
+          assert.ok(hasProps || hasAdditional, `bare object schema at ${path}`);
+        }
+        for (const [k, v] of Object.entries(node)) {
+          if (v && typeof v === 'object') check(v, `${path}.${k}`);
+        }
+      }
+
+      check(jsonSchema);
+
+      // Canonical PLAN_JSON_SCHEMA retains its original constraints intact
+      assert.strictEqual(PLAN_JSON_SCHEMA.properties.version.const, PLAN_VERSION);
+      assert.strictEqual(PLAN_JSON_SCHEMA.properties.intent.minLength, 1);
+      assert.strictEqual(PLAN_JSON_SCHEMA.properties.operations.items.properties.set.minProperties, 1);
+      assert.deepStrictEqual(PLAN_JSON_SCHEMA.properties.operations.items.properties.set.additionalProperties, { type: 'string' });
+      assert.strictEqual(PLAN_JSON_SCHEMA.properties.operations.items.properties.target.pattern, '^e\\d+$');
+      assert.strictEqual(PLAN_JSON_SCHEMA.properties.operations.items.properties.class.pattern, '^[a-zA-Z][a-zA-Z0-9_-]*$');
+      assert.strictEqual(PLAN_JSON_SCHEMA.properties.operations.items.properties.attrs.anyOf[1].minItems, 1);
+    });
+  });
+
+  describe('V2.0 schema validation & flat Gemini transport schema', () => {
+    it('accepts valid V2.0 plans with createContainer, group, and all five V1 ops', () => {
+      const plan = {
+        version: PLAN_VERSION_V2,
+        intent: 'Group cards into grid and style wrapper',
+        global: {
+          colorScheme: 'dark',
+          cssVariables: { '--bg': '#0f172a' },
+        },
+        operations: [
+          {
+            operationId: 'op1',
+            op: V2_OPERATION_TYPES.CREATE_CONTAINER,
+            containerId: 'c1',
+            tag: 'div',
+            anchor: 'e2',
+            placement: 'before',
+            role: 'region',
+            style: { display: 'grid', gap: '16px' },
+            attrs: { 'data-component': 'tx-shell', 'aria-label': 'Layout shell' },
+            dependsOn: [],
+          },
+          {
+            operationId: 'op2',
+            op: V2_OPERATION_TYPES.GROUP,
+            containerId: 'c2',
+            tag: 'section',
+            targets: ['e3', 'e4'],
+            anchor: 'e3',
+            placement: 'before',
+            style: { display: 'flex', gap: '12px' },
+            dependsOn: ['op1'],
+          },
+          { operationId: 'op3', op: V2_OPERATION_TYPES.STYLE, targetId: 'c2', set: { padding: '8px' }, dependsOn: ['op2'] },
+          { operationId: 'op4', op: V2_OPERATION_TYPES.ADD_CLASS, targetId: 'e3', class: 'card-active' },
+          { operationId: 'op5', op: V2_OPERATION_TYPES.REMOVE_CLASS, targetId: 'e3', class: 'card-old' },
+          { operationId: 'op6', op: V2_OPERATION_TYPES.SET_ATTR, targetId: 'c1', attrs: { 'aria-label': 'Main shell' } },
+          { operationId: 'op7', op: V2_OPERATION_TYPES.REMOVE_ATTR, targetId: 'e3', attrs: ['aria-hidden'] },
+        ],
+      };
+
+      const res = validatePlanV2(plan);
+      assert.strictEqual(res.valid, true, JSON.stringify(res.errorDetails));
+      assert.strictEqual(validatePlanByVersion(plan).valid, true);
+      assert.strictEqual(V2_MAX_CONTAINERS, 30);
+      assert.strictEqual(V2_MAX_ADDED_DEPTH, 1);
+    });
+
+    it('keeps V1 validatePlan() strict on version 1.0 and ^e\\d+$ targets', () => {
+      const v1Valid = {
+        version: '1.0',
+        intent: 'Style e1',
+        operations: [{ op: 'style', target: 'e1', set: { color: '#fff' } }],
+      };
+      assert.strictEqual(validatePlan(v1Valid).valid, true);
+      assert.strictEqual(validatePlanByVersion(v1Valid).valid, true);
+
+      const v1WithC = {
+        version: '1.0',
+        intent: 'Invalid c target in V1',
+        operations: [{ op: 'style', target: 'c1', set: { color: '#fff' } }],
+      };
+      assert.strictEqual(validatePlan(v1WithC).valid, false);
+      assert.strictEqual(validatePlanByVersion({ version: '3.0', intent: 'Bad', operations: [] }).valid, false);
+      assert.strictEqual(validatePlanV2(v1Valid).valid, false);
+    });
+
+    it('rejects invalid identity namespaces, unexpected fields, deferred ops, and invalid group/placement rules', () => {
+      const badIds = validatePlanV2({
+        version: '2.0',
+        intent: 'Bad IDs',
+        extraTop: true,
+        operations: [
+          {
+            operationId: 'c1',
+            op: 'createContainer',
+            containerId: 'e1',
+            tag: 'div',
+            anchor: 'op1',
+            placement: 'after',
+            dependsOn: ['c1', 'e2', 'op2', 'op2'],
+            unexpected: true,
+          },
+          {
+            operationId: 'op2',
+            op: 'group',
+            containerId: 'c2',
+            tag: 'div',
+            targets: ['e3', 'c1', 'e3'],
+            anchor: 'e4',
+            placement: 'before',
+          },
+        ],
+      });
+      assert.strictEqual(badIds.valid, false);
+      const codes = new Set(badIds.errorDetails.map((d) => d.code));
+      assert.ok(codes.has('UNEXPECTED_FIELD'));
+      assert.ok(codes.has('INVALID_OPERATION_ID'));
+      assert.ok(codes.has('INVALID_CONTAINER_ID'));
+      assert.ok(codes.has('INVALID_ANCHOR'));
+      assert.ok(codes.has('UNSUPPORTED_PLACEMENT'));
+      assert.ok(codes.has('INVALID_DEPENDENCY_REF'));
+      assert.ok(codes.has('DUPLICATE_DEPENDENCY_REF'));
+      assert.ok(codes.has('NESTED_GROUPING_NOT_ALLOWED'));
+      assert.ok(codes.has('DUPLICATE_GROUP_TARGET'));
+      assert.ok(codes.has('INVALID_GROUP_ANCHOR'));
+
+      for (const deferredOp of ['move', 'reorder', 'unwrap', 'removeContainer']) {
+        const res = validatePlanV2({
+          version: '2.0',
+          intent: `Deferred ${deferredOp}`,
+          operations: [{ operationId: 'op1', op: deferredOp }],
+        });
+        assert.strictEqual(res.valid, false);
+        assert.ok(res.errorDetails.some((d) => d.code === 'UNSUPPORTED_OPERATION'));
+      }
+    });
+
+    it('rejects more than MAX_CONTAINERS (30) declarations, accepts exactly 30, and checks container attrs', () => {
+      const makeContainers = (count) =>
+        Array.from({ length: count }, (_, i) => ({
+          operationId: `op${i + 1}`,
+          op: 'createContainer',
+          containerId: `c${i + 1}`,
+          tag: 'div',
+          anchor: 'e2',
+          placement: 'before',
+        }));
+
+      const exactlyMax = validatePlanV2({ version: '2.0', intent: 'Max containers', operations: makeContainers(30) });
+      assert.strictEqual(exactlyMax.valid, true);
+
+      const tooMany = validatePlanV2({ version: '2.0', intent: 'Too many containers', operations: makeContainers(31) });
+      assert.strictEqual(tooMany.valid, false);
+      assert.ok(tooMany.errorDetails.some((d) => d.code === 'MAX_CONTAINERS_EXCEEDED'));
+
+      const badAttrs = validatePlanV2({
+        version: '2.0',
+        intent: 'Bad container attrs',
+        operations: [
+          {
+            operationId: 'op1',
+            op: 'createContainer',
+            containerId: 'c1',
+            tag: 'div',
+            anchor: 'e2',
+            placement: 'before',
+            attrs: { 'aria-hidden': 'true', tabindex: '-1', role: 'button' },
+          },
+        ],
+      });
+      assert.strictEqual(badAttrs.valid, false);
+      assert.ok(badAttrs.errorDetails.some((d) => d.code === 'DISALLOWED_CONTAINER_ATTR'));
+      assert.ok(badAttrs.errorDetails.some((d) => d.code === 'DISALLOWED_CONTAINER_ROLE'));
+    });
+
+    it('emits flat Gemini V2 transport schema with explicit op variants and zero unsupported keywords', () => {
+      const transport = toGeminiJsonSchemaV2();
+      const banned = ['const', 'minProperties', 'maxProperties', 'minItems', 'maxItems', 'minLength', 'maxLength', 'pattern'];
+
+      function check(node, path = 'root') {
+        if (!node || typeof node !== 'object') return;
+        for (const key of banned) {
+          assert.ok(!(key in node), `found "${key}" at ${path}`);
+        }
+        if (node.type === 'object') {
+          const hasProps = node.properties && Object.keys(node.properties).length > 0;
+          const hasAdditional = 'additionalProperties' in node;
+          assert.ok(hasProps || hasAdditional, `bare object schema at ${path}`);
+        }
+        for (const [k, v] of Object.entries(node)) {
+          if (v && typeof v === 'object') check(v, `${path}.${k}`);
+        }
+      }
+
+      check(transport);
+      assert.deepStrictEqual(transport.properties.version.enum, ['2.0']);
+      const variants = transport.properties.operations.items.anyOf;
+      assert.strictEqual(variants.length, 7);
+      assert.deepStrictEqual(
+        variants.map((v) => v.properties.op.enum[0]),
+        ['createContainer', 'group', 'style', 'addClass', 'removeClass', 'setAttr', 'removeAttr']
+      );
+
+      // Canonical PLAN_V2_JSON_SCHEMA remains unmutated and retains exact patterns.
+      assert.strictEqual(PLAN_V2_JSON_SCHEMA.properties.version.const, '2.0');
+      assert.strictEqual(variants[0].properties.placement.enum.length, 1);
+      assert.strictEqual(variants[0].properties.placement.enum[0], 'before');
+      assert.strictEqual(PLAN_V2_JSON_SCHEMA.properties.operations.items.anyOf[0].properties.anchor.pattern, '^(?:e|c)\\d+$');
+      assert.strictEqual(PLAN_V2_JSON_SCHEMA.properties.operations.items.anyOf[1].properties.targets.items.pattern, '^e\\d+$');
+      assert.strictEqual(PLAN_V2_JSON_SCHEMA.properties.operations.items.anyOf[2].properties.targetId.pattern, '^(?:e|c)\\d+$');
+    });
+
+    it('handles matching, conflicting, malformed, and single-source container role declarations', () => {
+      const baseOp = { operationId: 'op1', op: 'createContainer', containerId: 'c1', tag: 'div', anchor: 'e2', placement: 'before' };
+
+      assert.strictEqual(validatePlanV2({ version: '2.0', intent: 'Match', operations: [{ ...baseOp, role: 'region', attrs: { role: 'region' } }] }).valid, true);
+      assert.strictEqual(validatePlanV2({ version: '2.0', intent: 'Single top', operations: [{ ...baseOp, role: 'group' }] }).valid, true);
+      assert.strictEqual(validatePlanV2({ version: '2.0', intent: 'Single attr', operations: [{ ...baseOp, attrs: { role: 'region' } }] }).valid, true);
+
+      const conflict = validatePlanV2({ version: '2.0', intent: 'Conflict', operations: [{ ...baseOp, role: 'region', attrs: { role: 'group' } }] });
+      assert.strictEqual(conflict.valid, false);
+      assert.ok(conflict.errorDetails.some((d) => d.code === 'CONFLICTING_CONTAINER_ROLE'));
+
+      const nonCanonical = validatePlanV2({ version: '2.0', intent: 'Non-canonical role', operations: [{ ...baseOp, role: '  REGION  ' }] });
+      assert.strictEqual(nonCanonical.valid, false);
+      assert.ok(nonCanonical.errorDetails.some((d) => d.code === 'DISALLOWED_CONTAINER_ROLE'));
+
+      const malformedAttr = validatePlanV2({ version: '2.0', intent: 'Malformed attr role', operations: [{ ...baseOp, role: 'region', attrs: { role: 123 } }] });
+      assert.strictEqual(malformedAttr.valid, false);
+      assert.ok(malformedAttr.errorDetails.some((d) => d.code === 'INVALID_ATTR_VALUE'));
+    });
+
+    it('fails closed on malformed V2 plan inputs, stateful/throwing getters, sparse arrays, and Proxy traps', () => {
+      // Stateful anchor getter must be rejected without ever being invoked.
+      let anchorInvocations = 0;
+      const statefulAnchorOp = {
+        operationId: 'op1',
+        op: 'createContainer',
+        containerId: 'c1',
+        tag: 'div',
+        placement: 'before',
+      };
+      Object.defineProperty(statefulAnchorOp, 'anchor', {
+        enumerable: true,
+        get() {
+          anchorInvocations++;
+          return anchorInvocations === 1 ? 'e3' : 'e4';
+        },
+      });
+      const statefulPlan = { version: '2.0', intent: 'Stateful anchor', operations: [statefulAnchorOp] };
+      const statefulRes = validatePlanV2(statefulPlan);
+      assert.strictEqual(statefulRes.valid, false);
+      assert.strictEqual(anchorInvocations, 0);
+      assert.ok(statefulRes.errorDetails.some((d) => d.code === 'ACCESSOR_PROPERTY_NOT_ALLOWED'));
+
+      // Stateful operations array getter must also be rejected without being invoked.
+      let opsInvocations = 0;
+      const statefulOpsPlan = { version: '2.0', intent: 'Stateful ops' };
+      Object.defineProperty(statefulOpsPlan, 'operations', {
+        enumerable: true,
+        get() {
+          opsInvocations++;
+          return [];
+        },
+      });
+      const opsRes = validatePlanV2(statefulOpsPlan);
+      assert.strictEqual(opsRes.valid, false);
+      assert.strictEqual(opsInvocations, 0);
+      assert.ok(opsRes.errorDetails.some((d) => d.code === 'ACCESSOR_PROPERTY_NOT_ALLOWED'));
+
+      // Sparse operations array must be rejected.
+      const sparsePlan = { version: '2.0', intent: 'Sparse', operations: [, { operationId: 'op1', op: 'style', targetId: 'e2', set: { color: 'red' } }] };
+      const sparseRes = validatePlanV2(sparsePlan);
+      assert.strictEqual(sparseRes.valid, false);
+      assert.ok(sparseRes.errorDetails.some((d) => d.code === 'SPARSE_ARRAY_NOT_ALLOWED'));
+
+      // Circular reference must fail closed without throwing.
+      const circularOp = { operationId: 'op1', op: 'style', targetId: 'e2' };
+      circularOp.set = circularOp;
+      const circularRes = validatePlanV2({ version: '2.0', intent: 'Circular', operations: [circularOp] });
+      assert.strictEqual(circularRes.valid, false);
+      assert.ok(circularRes.errorDetails.some((d) => d.code === 'CIRCULAR_INPUT_REFERENCE'));
+
+      // validatePlanByVersion must catch throwing version getter and Proxy getPrototypeOf trap.
+      const throwVersion = Object.defineProperty({}, 'version', {
+        enumerable: true,
+        get() {
+          throw new Error('boom:version');
+        },
+      });
+      assert.strictEqual(validatePlanByVersion(throwVersion).valid, false);
+      const proxyThrowProto = new Proxy({}, {
+        getPrototypeOf() {
+          throw new Error('boom:proto');
+        },
+      });
+      assert.strictEqual(validatePlanByVersion(proxyThrowProto).valid, false);
+
+      const throwingPlan = { version: '2.0', intent: 'Throw', operations: [{ operationId: 'op1', op: 'style', targetId: 'e2' }] };
+      Object.defineProperty(throwingPlan.operations[0], 'set', {
+        enumerable: true,
+        get() {
+          throw new Error('hostile getter');
+        },
+      });
+      const thrownRes = validatePlanV2(throwingPlan);
+      assert.strictEqual(thrownRes.valid, false);
+      assert.ok(thrownRes.errorDetails.some((d) => d.code === 'ACCESSOR_PROPERTY_NOT_ALLOWED'));
+
+      assert.strictEqual(validatePlanV2(null).valid, false);
+      assert.strictEqual(validatePlanV2([]).valid, false);
+      assert.strictEqual(validatePlanV2(Object.create({ version: '2.0', intent: 'Inherited', operations: [] })).valid, false);
+      assert.strictEqual(validatePlanV2({ version: '2.0', intent: 'Bad ops', operations: 'nope' }).valid, false);
+      assert.strictEqual(validatePlanV2({ version: '2.0', intent: 'Array op', operations: [[]] }).valid, false);
+    });
+
+    it('filters toGeminiJsonSchemaV2() by allowedOps and includeGlobal without mutating canonical schema', () => {
+      assert.deepStrictEqual([...DEFAULT_V2_EXECUTABLE_OPS], ['createContainer', 'group']);
+
+      const filtered = toGeminiJsonSchemaV2({
+        allowedOps: [...DEFAULT_V2_EXECUTABLE_OPS],
+        includeGlobal: false,
+      });
+      const filteredVariants = filtered.properties.operations.items.anyOf;
+      assert.strictEqual(filteredVariants.length, 2);
+      assert.deepStrictEqual(
+        filteredVariants.map((v) => v.properties.op.enum[0]),
+        ['createContainer', 'group']
+      );
+      assert.strictEqual('global' in filtered.properties, false);
+      assert.ok(filtered.required.includes('version'));
+      assert.ok(filtered.required.includes('intent'));
+      assert.ok(filtered.required.includes('operations'));
+
+      // Full no-arg schema still exposes all 7 variants and global.
+      const full = toGeminiJsonSchemaV2();
+      assert.strictEqual(full.properties.operations.items.anyOf.length, 7);
+      assert.strictEqual('global' in full.properties, true);
+
+      // Canonical PLAN_V2_JSON_SCHEMA remains unmutated.
+      assert.strictEqual(PLAN_V2_JSON_SCHEMA.properties.operations.items.anyOf.length, 7);
+      assert.strictEqual('global' in PLAN_V2_JSON_SCHEMA.properties, true);
+
+      // Invalid options and allowedOps throw explicitly.
+      assert.throws(() => toGeminiJsonSchemaV2({ allowedOps: [] }), Error);
+      assert.throws(() => toGeminiJsonSchemaV2({ allowedOps: 'group' }), Error);
+      assert.throws(() => toGeminiJsonSchemaV2({ allowedOps: ['bogusOp'] }), Error);
+      assert.throws(() => toGeminiJsonSchemaV2({ allowedOps: ['group', 'group'] }), Error);
+      assert.throws(() => toGeminiJsonSchemaV2({ allowedOps: [, 'group'] }), Error);
+      assert.throws(() => toGeminiJsonSchemaV2({ includeGlobal: 'false' }), Error);
+      assert.throws(() => toGeminiJsonSchemaV2({ includeGlobal: 0 }), Error);
+      assert.throws(() => toGeminiJsonSchemaV2([]), Error);
+      assert.throws(() => toGeminiJsonSchemaV2(null), Error);
+      assert.throws(() => toGeminiJsonSchemaV2(new Date()), Error);
+      assert.throws(() => toGeminiJsonSchemaV2(Object.create({ includeGlobal: false })), Error);
+      assert.throws(() => toGeminiJsonSchemaV2(Object.create({ allowedOps: ['group'] })), Error);
+      assert.strictEqual(PLAN_V2_JSON_SCHEMA.properties.operations.items.anyOf.length, 7);
+      assert.strictEqual('global' in PLAN_V2_JSON_SCHEMA.properties, true);
+    });
+
+    it('enforces strict V2 container attribute validation for setAttr/removeAttr on c targets while preserving e targets', () => {
+      const baseCreate = {
+        operationId: 'op1',
+        op: 'createContainer',
+        containerId: 'c1',
+        tag: 'section',
+        anchor: 'e2',
+        placement: 'before',
+      };
+
+      // Accepted container attrs via setAttr
+      const okContainer = validatePlanV2({
+        version: '2.0',
+        intent: 'Valid container attrs',
+        operations: [
+          baseCreate,
+          {
+            operationId: 'op2',
+            op: 'setAttr',
+            targetId: 'c1',
+            attrs: {
+              'data-component': 'tx-hero',
+              'aria-label': 'Hero section',
+              role: 'region',
+              dir: 'ltr',
+              lang: 'en',
+            },
+            dependsOn: ['op1'],
+          },
+          {
+            operationId: 'op3',
+            op: 'removeAttr',
+            targetId: 'c1',
+            attrs: ['dir', 'lang'],
+            dependsOn: ['op2'],
+          },
+        ],
+      });
+      assert.strictEqual(okContainer.valid, true, JSON.stringify(okContainer.errorDetails));
+
+      // Rejected setAttr cases on c1
+      const badCases = [
+        [{ role: 'button' }, 'DISALLOWED_CONTAINER_ROLE'],
+        [{ 'aria-label': '   ' }, 'INVALID_ATTR_VALUE'],
+        [{ 'aria-hidden': 'true' }, 'DISALLOWED_CONTAINER_ATTR'],
+        [{ tabindex: '-1' }, 'DISALLOWED_CONTAINER_ATTR'],
+        [{ onclick: 'alert(1)' }, 'DISALLOWED_CONTAINER_ATTR'],
+        [{ class: 'foo' }, 'DISALLOWED_CONTAINER_ATTR'],
+      ];
+      for (const [attrs, expectedCode] of badCases) {
+        const res = validatePlanV2({
+          version: '2.0',
+          intent: 'Bad container setAttr',
+          operations: [
+            baseCreate,
+            { operationId: 'op2', op: 'setAttr', targetId: 'c1', attrs, dependsOn: ['op1'] },
+          ],
+        });
+        assert.strictEqual(res.valid, false, `Expected failure for ${JSON.stringify(attrs)}`);
+        assert.ok(
+          res.errorDetails.some((d) => d.code === expectedCode),
+          `Expected code ${expectedCode} for ${JSON.stringify(attrs)}, got ${JSON.stringify(res.errorDetails)}`
+        );
+      }
+
+      // Rejected removeAttr cases on c1
+      for (const attr of ['data-component', 'role', 'aria-label']) {
+        const res = validatePlanV2({
+          version: '2.0',
+          intent: `Remove protected ${attr}`,
+          operations: [
+            baseCreate,
+            { operationId: 'op2', op: 'removeAttr', targetId: 'c1', attrs: [attr], dependsOn: ['op1'] },
+          ],
+        });
+        assert.strictEqual(res.valid, false);
+        assert.ok(res.errorDetails.some((d) => d.code === 'PROTECTED_CONTAINER_ATTR'));
+      }
+      const removeDisallowed = validatePlanV2({
+        version: '2.0',
+        intent: 'Remove disallowed attr on c1',
+        operations: [
+          baseCreate,
+          { operationId: 'op2', op: 'removeAttr', targetId: 'c1', attrs: ['aria-hidden'], dependsOn: ['op1'] },
+        ],
+      });
+      assert.strictEqual(removeDisallowed.valid, false);
+      assert.ok(removeDisallowed.errorDetails.some((d) => d.code === 'DISALLOWED_CONTAINER_ATTR'));
+
+      // Existing webpage e target attribute operations remain valid
+      const okSite = validatePlanV2({
+        version: '2.0',
+        intent: 'Valid e target attr ops',
+        operations: [
+          { operationId: 'op1', op: 'setAttr', targetId: 'e3', attrs: { 'aria-label': 'Read more', tabindex: '0' } },
+          { operationId: 'op2', op: 'removeAttr', targetId: 'e3', attrs: ['aria-hidden'] },
+        ],
+      });
+      assert.strictEqual(okSite.valid, true, JSON.stringify(okSite.errorDetails));
     });
   });
 

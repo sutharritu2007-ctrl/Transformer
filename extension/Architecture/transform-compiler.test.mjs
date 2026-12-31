@@ -1277,4 +1277,607 @@ describe('transform-compiler.js', () => {
       assert.ok(countDiagnostics(result.diagnostics, 'error') > 0);
     });
   });
+
+  // -------------------------------------------------------------------------
+  // Stage 3D.2C.2: Preservation Policy Integration
+  // -------------------------------------------------------------------------
+
+  describe('Preservation Policy Integration (Stage 3D.2C.2)', () => {
+    it('rejects single destructive style op and reversed destructive style op without masking', () => {
+      const single = compilePlan(
+        createCompilerTestPlan([{ op: 'style', target: 'e2', set: { display: 'none' } }]),
+        blueprint
+      );
+      assert.equal(single.success, false);
+      const err = findDiagnostic(single.diagnostics, 'DESTRUCTIVE_DISPLAY_NONE');
+      assert.ok(err);
+      assert.equal(err.level, 'error');
+      assert.equal(err.targetId, 'e2');
+      assert.equal(err.scope, 'target');
+      assert.equal(err.operationIndex, 0);
+      assert.deepEqual(err.operationIds, ['style-0']);
+      assert.equal(err.evidenceStatus, 'blueprint-fallback');
+
+      // Reversal by a later safe op MUST NOT erase the earlier individual destructive violation.
+      const reversed = compilePlan(
+        createCompilerTestPlan([
+          { op: 'style', target: 'e2', set: { display: 'none' } },
+          { op: 'style', target: 'e2', set: { display: 'flex' } },
+        ]),
+        blueprint
+      );
+      assert.equal(reversed.success, false);
+      const revErr = findDiagnostic(reversed.diagnostics, 'DESTRUCTIVE_DISPLAY_NONE');
+      assert.ok(revErr);
+      assert.deepEqual(revErr.operationIds, ['style-0']);
+      assert.equal(revErr.operationIndex, 0);
+    });
+
+    it('detects split multi-op destructive style combinations and deduplicates preserving operationIds', () => {
+      const splitBox = compilePlan(
+        createCompilerTestPlan([
+          { op: 'style', target: 'e2', set: { width: '0px' } },
+          { op: 'style', target: 'e2', set: { overflow: 'hidden' } },
+        ]),
+        blueprint
+      );
+      assert.equal(splitBox.success, false);
+      const boxErr = findDiagnostic(splitBox.diagnostics, 'COMBINED_BOX_COLLAPSE');
+      assert.ok(boxErr);
+      assert.deepEqual(boxErr.operationIds, ['style-0', 'style-1']);
+      assert.equal(boxErr.operationIndex, 0);
+
+      const splitColor = compilePlan(
+        createCompilerTestPlan([
+          { op: 'style', target: 'e2', set: { color: '#222222' } },
+          { op: 'style', target: 'e2', set: { backgroundColor: '#222222' } },
+        ]),
+        blueprint
+      );
+      assert.equal(splitColor.success, false);
+      const colorErr = findDiagnostic(splitColor.diagnostics, 'COMBINED_SAME_COLOR_CONCEALMENT');
+      assert.ok(colorErr);
+      assert.deepEqual(colorErr.operationIds, ['style-0', 'style-1']);
+
+      // Duplicate destructive style ops deduplicate to one finding with BOTH op IDs preserved.
+      const dupOps = compilePlan(
+        createCompilerTestPlan([
+          { op: 'style', target: 'e2', set: { display: 'none' } },
+          { op: 'style', target: 'e2', set: { display: 'none' } },
+        ]),
+        blueprint
+      );
+      assert.equal(dupOps.success, false);
+      const dupMatches = dupOps.diagnostics.filter((d) => d.code === 'DESTRUCTIVE_DISPLAY_NONE');
+      assert.equal(dupMatches.length, 1);
+      assert.deepEqual(dupMatches[0].operationIds, ['style-0', 'style-1']);
+      assert.equal(dupMatches[0].operationIndex, 0);
+    });
+
+    it('evaluates attribute operations individually, merged, with reversals, reintroduction, and existingAttrs seam', () => {
+      const bp = createTestBlueprint({
+        root: 'e1',
+        nodes: {
+          e1: { t: 'body', c: ['e2'] },
+          e2: { t: 'button', r: 'button', ik: 'button' }, // interactive, no serialized text
+        },
+      });
+
+      // Unknown text evidence on blueprint fallback blocks aria-label removal.
+      const rmUnknown = compilePlan(
+        createCompilerTestPlan([{ op: 'removeAttr', target: 'e2', attrs: ['aria-label'] }]),
+        bp
+      );
+      assert.equal(rmUnknown.success, false);
+      assert.ok(findDiagnostic(rmUnknown.diagnostics, 'UNVERIFIED_REMOVE_ACCESSIBLE_NAME'));
+
+      // Combined accessibility degradation (name removal + negative tabindex).
+      const combo = compilePlan(
+        createCompilerTestPlan([
+          { op: 'removeAttr', target: 'e2', attrs: ['aria-label'] },
+          { op: 'setAttr', target: 'e2', attrs: { tabindex: '-1' } },
+        ]),
+        bp
+      );
+      assert.equal(combo.success, false);
+      const nf = findDiagnostic(combo.diagnostics, 'COMBINED_A11Y_NAME_AND_FOCUS_LOSS');
+      assert.ok(nf);
+      assert.deepEqual(nf.operationIds, ['removeAttr-0-0', 'setAttr-1-0']);
+
+      // Reversal retains per-op failure and clears combined hidden diagnostic.
+      const reversed = compilePlan(
+        createCompilerTestPlan([
+          { op: 'setAttr', target: 'e2', attrs: { 'aria-hidden': 'true' } },
+          { op: 'setAttr', target: 'e2', attrs: { 'aria-hidden': 'false' } },
+          { op: 'setAttr', target: 'e2', attrs: { tabindex: '-1' } },
+        ]),
+        bp
+      );
+      assert.equal(reversed.success, false);
+      assert.ok(findDiagnostic(reversed.diagnostics, 'DESTRUCTIVE_ARIA_HIDDEN'));
+      assert.equal(findDiagnostic(reversed.diagnostics, 'COMBINED_A11Y_HIDDEN_DEGRADATION'), undefined);
+
+      // Safe then destructive reintroduction attributes final op ID in combined finding.
+      const reintroduced = compilePlan(
+        createCompilerTestPlan([
+          { op: 'setAttr', target: 'e2', attrs: { 'aria-hidden': 'false' } },
+          { op: 'setAttr', target: 'e2', attrs: { 'aria-hidden': 'true' } },
+          { op: 'setAttr', target: 'e2', attrs: { tabindex: '-1' } },
+        ]),
+        bp
+      );
+      assert.equal(reintroduced.success, false);
+      const hc = findDiagnostic(reintroduced.diagnostics, 'COMBINED_A11Y_HIDDEN_DEGRADATION');
+      assert.ok(hc);
+      assert.deepEqual(hc.operationIds, ['setAttr-1-0', 'setAttr-2-0']);
+
+      // Existing attributes passed through isolated internal test seam.
+      const withExisting = compilePlan(
+        createCompilerTestPlan([{ op: 'removeAttr', target: 'e2', attrs: ['aria-label'] }]),
+        bp,
+        {
+          existingAttrsById: { e2: { 'aria-hidden': 'true', 'aria-label': 'Close' } },
+        }
+      );
+      assert.equal(withExisting.success, false);
+      const exCombo = findDiagnostic(withExisting.diagnostics, 'COMBINED_A11Y_HIDDEN_DEGRADATION');
+      assert.ok(exCombo);
+      assert.deepEqual(exCombo.operationIds, ['removeAttr-0-0']);
+      assert.deepEqual(exCombo.details.existingStateAttrs, ['aria-hidden']);
+    });
+
+    it('evaluates global.cssVariables cycles, malformed, warnings, and preserves harmless raw tokens', () => {
+      // Cycles (direct, composite, downstream) and unterminated quote block compilation.
+      const cyclicPlan = {
+        version: PLAN_VERSION,
+        intent: 'Cyclic vars',
+        global: {
+          cssVariables: {
+            '--self': 'var(--self)',
+            '--calc-a': 'calc(var(--calc-b) + 1px)',
+            '--calc-b': 'calc(var(--calc-a) + 1px)',
+            '--down': 'calc(var(--calc-a) + 2px)',
+            '--unterm': '"oops',
+          },
+        },
+        operations: [],
+      };
+      const cyclicRes = compilePlan(cyclicPlan, blueprint);
+      assert.equal(cyclicRes.success, false);
+      assert.ok(cyclicRes.diagnostics.some((d) => d.code === 'GLOBAL_CSS_VAR_CYCLE' && d.variable === '--self' && d.cycleKind === 'self'));
+      assert.ok(cyclicRes.diagnostics.some((d) => d.code === 'GLOBAL_CSS_VAR_CYCLE' && d.variable === '--calc-a' && d.cycleKind === 'self'));
+      assert.ok(cyclicRes.diagnostics.some((d) => d.code === 'GLOBAL_CSS_VAR_CYCLE' && d.variable === '--down' && d.cycleKind === 'downstream'));
+      assert.ok(cyclicRes.diagnostics.some((d) => d.code === 'GLOBAL_CSS_VAR_MALFORMED' && d.variable === '--unterm'));
+
+      // Unresolved, fallback, composite warnings + raw harmless tokens succeed with runtime-verification flags.
+      const warnPlan = {
+        version: PLAN_VERSION,
+        intent: 'Harmless theme tokens and warnings',
+        global: {
+          cssVariables: {
+            '--bg': 'transparent',
+            '--border': 'none',
+            '--gap': '0',
+            '--pad': '0px',
+            '--missing': 'var(--nope)',
+            '--fb': 'var(--nope, #111)',
+            '--comp': 'calc(var(--pad) + 4px)',
+          },
+        },
+        operations: [],
+      };
+      const warnRes = compilePlan(warnPlan, blueprint);
+      assert.equal(warnRes.success, true);
+      assert.ok(warnRes.diagnostics.some((d) => d.code === 'GLOBAL_CSS_VAR_UNRESOLVED' && d.requiresRuntimeVerification === true));
+      assert.ok(warnRes.diagnostics.some((d) => d.code === 'GLOBAL_CSS_VAR_FALLBACK' && d.requiresRuntimeVerification === true));
+      assert.ok(warnRes.diagnostics.some((d) => d.code === 'GLOBAL_CSS_VAR_COMPOSITE' && d.requiresRuntimeVerification === true));
+
+      // Extended diagnostic fields survive serialize/deserialize round-trip.
+      const rt = deserializeCompileResult(serializeCompileResult(warnRes));
+      assert.deepEqual(rt, warnRes);
+    });
+
+    it('ignores spoofed blueprint.targetMeta and supports isolated internal metadata seam only', () => {
+      const spoofedBlueprint = createTestBlueprint({
+        root: 'e1',
+        nodes: {
+          e1: { t: 'body', c: ['e2'] },
+          e2: { t: 'div' },
+        },
+        targetMeta: {
+          e2: {
+            tier: 'decorative',
+            hasOwnText: false,
+            hasInteractiveDescendant: false,
+            hasContentDescendant: false,
+            isAccessibilityHidden: false,
+            isExplicitlyDecorative: true,
+            protect: null,
+            complete: true,
+          },
+        },
+      });
+
+      const destructivePlan = createCompilerTestPlan([
+        { op: 'style', target: 'e2', set: { display: 'none' } },
+      ]);
+
+      // Spoofed blueprint.targetMeta MUST be ignored.
+      const spoofedRes = compilePlan(destructivePlan, spoofedBlueprint);
+      assert.equal(spoofedRes.success, false);
+      const err = findDiagnostic(spoofedRes.diagnostics, 'DESTRUCTIVE_DISPLAY_NONE');
+      assert.ok(err);
+      assert.equal(err.evidenceStatus, 'blueprint-fallback');
+
+      // Explicit internal test seam with validated known-complete decorative meta allows warning-only.
+      const seamRes = compilePlan(destructivePlan, spoofedBlueprint, {
+        targetMetaById: {
+          e2: {
+            tier: 'decorative',
+            hasOwnText: false,
+            hasInteractiveDescendant: false,
+            hasContentDescendant: false,
+            isAccessibilityHidden: false,
+            isExplicitlyDecorative: true,
+            protect: null,
+            complete: true,
+          },
+        },
+      });
+      assert.equal(seamRes.success, true);
+      const warn = findDiagnostic(seamRes.diagnostics, 'DESTRUCTIVE_DISPLAY_NONE');
+      assert.ok(warn);
+      assert.equal(warn.level, 'warning');
+      assert.equal(warn.evidenceStatus, 'known-complete');
+
+      // Invalid metadata through seam fails closed to unknown/error.
+      const badSeamRes = compilePlan(destructivePlan, spoofedBlueprint, {
+        targetMetaById: {
+          e2: { tier: 'decorative', complete: false, protect: null },
+        },
+      });
+      assert.equal(badSeamRes.success, false);
+      assert.equal(findDiagnostic(badSeamRes.diagnostics, 'DESTRUCTIVE_DISPLAY_NONE').evidenceStatus, 'unknown');
+    });
+
+    it('rejects inherited and custom-prototype compilerOptions seams while accepting null-prototype options', () => {
+      const decorativeMeta = {
+        tier: 'decorative',
+        hasOwnText: false,
+        hasInteractiveDescendant: false,
+        hasContentDescendant: false,
+        isAccessibilityHidden: false,
+        isExplicitlyDecorative: true,
+        protect: null,
+        complete: true,
+      };
+      const bp = createTestBlueprint({
+        root: 'e1',
+        nodes: {
+          e1: { t: 'body', c: ['e2', 'e3'] },
+          e2: { t: 'div' },
+          e3: { t: 'button', r: 'button', ik: 'button' },
+        },
+      });
+      const hidePlan = createCompilerTestPlan([{ op: 'style', target: 'e2', set: { display: 'none' } }]);
+
+      // Inherited targetMetaById must NOT grant decorative exemption.
+      const inhMetaOpts = Object.create({ targetMetaById: { e2: decorativeMeta } });
+      const inhMetaRes = compilePlan(hidePlan, bp, inhMetaOpts);
+      assert.equal(inhMetaRes.success, false);
+      assert.equal(findDiagnostic(inhMetaRes.diagnostics, 'DESTRUCTIVE_DISPLAY_NONE').level, 'error');
+      assert.equal(findDiagnostic(inhMetaRes.diagnostics, 'DESTRUCTIVE_DISPLAY_NONE').evidenceStatus, 'blueprint-fallback');
+
+      // Inherited getTargetMeta must NOT grant decorative exemption.
+      const inhFnOpts = Object.create({ getTargetMeta: () => decorativeMeta });
+      const inhFnRes = compilePlan(hidePlan, bp, inhFnOpts);
+      assert.equal(inhFnRes.success, false);
+      assert.equal(findDiagnostic(inhFnRes.diagnostics, 'DESTRUCTIVE_DISPLAY_NONE').level, 'error');
+      assert.equal(findDiagnostic(inhFnRes.diagnostics, 'DESTRUCTIVE_DISPLAY_NONE').evidenceStatus, 'blueprint-fallback');
+
+      // Inherited existingAttrsById must NOT inject pre-existing attributes.
+      const inhExistingOpts = Object.create({ existingAttrsById: { e3: { 'aria-hidden': 'true' } } });
+      const inhExistingRes = compilePlan(
+        createCompilerTestPlan([{ op: 'setAttr', target: 'e3', attrs: { tabindex: '-1' } }]),
+        bp,
+        inhExistingOpts
+      );
+      assert.equal(findDiagnostic(inhExistingRes.diagnostics, 'EXISTING_ARIA_HIDDEN_STATE'), undefined);
+      assert.equal(findDiagnostic(inhExistingRes.diagnostics, 'COMBINED_A11Y_HIDDEN_DEGRADATION'), undefined);
+
+      // Custom prototype compilerOptions must be ignored even with own properties.
+      class CustomOpts {}
+      const customOpts = new CustomOpts();
+      customOpts.targetMetaById = { e2: decorativeMeta };
+      const customRes = compilePlan(hidePlan, bp, customOpts);
+      assert.equal(customRes.success, false);
+      assert.equal(findDiagnostic(customRes.diagnostics, 'DESTRUCTIVE_DISPLAY_NONE').level, 'error');
+      assert.equal(findDiagnostic(customRes.diagnostics, 'DESTRUCTIVE_DISPLAY_NONE').evidenceStatus, 'blueprint-fallback');
+
+      // Null-prototype compilerOptions with valid own metadata are accepted.
+      const nullProtoOpts = Object.create(null);
+      nullProtoOpts.targetMetaById = { e2: decorativeMeta };
+      const nullProtoRes = compilePlan(hidePlan, bp, nullProtoOpts);
+      assert.equal(nullProtoRes.success, true);
+      const nullWarn = findDiagnostic(nullProtoRes.diagnostics, 'DESTRUCTIVE_DISPLAY_NONE');
+      assert.equal(nullWarn.level, 'warning');
+      assert.equal(nullWarn.evidenceStatus, 'known-complete');
+
+      // Own callback returning invalid or throwing metadata fails closed to unknown/error.
+      const badCbRes = compilePlan(hidePlan, bp, {
+        getTargetMeta: () => ({ tier: 'decorative', complete: false, protect: null }),
+      });
+      assert.equal(badCbRes.success, false);
+      assert.equal(findDiagnostic(badCbRes.diagnostics, 'DESTRUCTIVE_DISPLAY_NONE').evidenceStatus, 'unknown');
+
+      const throwCbRes = compilePlan(hidePlan, bp, {
+        getTargetMeta: () => { throw new Error('boom'); },
+      });
+      assert.equal(throwCbRes.success, false);
+      assert.equal(findDiagnostic(throwCbRes.diagnostics, 'DESTRUCTIVE_DISPLAY_NONE').evidenceStatus, 'unknown');
+    });
+
+    it('attributes accurate operationIndex and contributing properties on merged style findings', () => {
+      const divBp = createTestBlueprint({
+        root: 'e1',
+        nodes: {
+          e1: { t: 'body', c: ['e2'] },
+          e2: { t: 'div' },
+        },
+      });
+
+      // style-0 safe padding, style-1 height: 0px -> must report operationIndex: 1, operationIds: ['style-1'].
+      const heightRes = compilePlan(
+        createCompilerTestPlan([
+          { op: 'style', target: 'e2', set: { padding: '4px' } },
+          { op: 'style', target: 'e2', set: { height: '0px' } },
+        ]),
+        divBp
+      );
+      const heightWarn = findDiagnostic(heightRes.diagnostics, 'SUSPICIOUS_ZERO_DIMENSION');
+      assert.ok(heightWarn);
+      assert.equal(heightWarn.operationIndex, 1);
+      assert.deepEqual(heightWarn.operationIds, ['style-1']);
+
+      // Same attribution accuracy for interactive error finding (DESTRUCTIVE_ZERO_DIMENSION).
+      const btnHeightRes = compilePlan(
+        createCompilerTestPlan([
+          { op: 'style', target: 'e2', set: { padding: '4px' } },
+          { op: 'style', target: 'e2', set: { height: '0px' } },
+        ]),
+        blueprint
+      );
+      assert.equal(btnHeightRes.success, false);
+      const heightErr = findDiagnostic(btnHeightRes.diagnostics, 'DESTRUCTIVE_ZERO_DIMENSION');
+      assert.ok(heightErr);
+      assert.equal(heightErr.operationIndex, 1);
+      assert.deepEqual(heightErr.operationIds, ['style-1']);
+
+      // Unrelated style-2 padding must NOT be blamed for COMBINED_BOX_COLLAPSE.
+      const boxRes = compilePlan(
+        createCompilerTestPlan([
+          { op: 'style', target: 'e2', set: { width: '0px' } },
+          { op: 'style', target: 'e2', set: { overflow: 'hidden' } },
+          { op: 'style', target: 'e2', set: { padding: '8px' } },
+        ]),
+        divBp
+      );
+      assert.equal(boxRes.success, false);
+      const boxErr = findDiagnostic(boxRes.diagnostics, 'COMBINED_BOX_COLLAPSE');
+      assert.ok(boxErr);
+      assert.equal(boxErr.operationIndex, 0);
+      assert.deepEqual(boxErr.operationIds, ['style-0', 'style-1']);
+      assert.deepEqual(boxErr.details.properties, ['overflow', 'width']);
+
+      // Unrelated style-0 must NOT be blamed for COMBINED_OFFSCREEN_POSITIONING on style-1 + style-2.
+      const offscreenRes = compilePlan(
+        createCompilerTestPlan([
+          { op: 'style', target: 'e2', set: { padding: '8px' } },
+          { op: 'style', target: 'e2', set: { position: 'fixed' } },
+          { op: 'style', target: 'e2', set: { left: '-5000px' } },
+        ]),
+        divBp
+      );
+      assert.equal(offscreenRes.success, false);
+      const offErr = findDiagnostic(offscreenRes.diagnostics, 'COMBINED_OFFSCREEN_POSITIONING');
+      assert.ok(offErr);
+      assert.equal(offErr.operationIndex, 1);
+      assert.deepEqual(offErr.operationIds, ['style-1', 'style-2']);
+      assert.deepEqual(offErr.details.properties, ['left', 'position']);
+
+      // Fullscreen overlay includes edge and backgroundColor properties while excluding unrelated ops.
+      const overlayRes = compilePlan(
+        createCompilerTestPlan([
+          { op: 'style', target: 'e2', set: { padding: '4px' } },
+          { op: 'style', target: 'e2', set: { position: 'fixed', top: '0', left: '0', right: '0', bottom: '0', zIndex: '500' } },
+          { op: 'style', target: 'e2', set: { backgroundColor: '#000' } },
+        ]),
+        divBp
+      );
+      assert.equal(overlayRes.success, false);
+      const ovErr = findDiagnostic(overlayRes.diagnostics, 'COMBINED_FULLSCREEN_OVERLAY');
+      assert.ok(ovErr);
+      assert.equal(ovErr.operationIndex, 1);
+      assert.deepEqual(ovErr.operationIds, ['style-1', 'style-2']);
+      assert.deepEqual(ovErr.details.properties, ['backgroundColor', 'bottom', 'left', 'position', 'right', 'top', 'zIndex']);
+
+      // Fullscreen interaction block excludes unrelated ops.
+      const blockRes = compilePlan(
+        createCompilerTestPlan([
+          { op: 'style', target: 'e2', set: { color: '#fff' } },
+          { op: 'style', target: 'e2', set: { position: 'fixed', width: '100vw', height: '100vh', zIndex: '500' } },
+        ]),
+        divBp
+      );
+      assert.equal(blockRes.success, false);
+      const blockErr = findDiagnostic(blockRes.diagnostics, 'COMBINED_FULLSCREEN_INTERACTION_BLOCK');
+      assert.ok(blockErr);
+      assert.equal(blockErr.operationIndex, 1);
+      assert.deepEqual(blockErr.operationIds, ['style-1']);
+      assert.deepEqual(blockErr.details.properties, ['height', 'position', 'width', 'zIndex']);
+    });
+
+    it('emits non-blocking runtime-verification warning for literal-only global.cssVariables without duplicating', () => {
+      const litRes = compilePlan(
+        {
+          version: PLAN_VERSION,
+          intent: 'Define literal brand variable',
+          global: { cssVariables: { '--brand': '#2563eb' } },
+          operations: [],
+        },
+        blueprint
+      );
+      assert.equal(litRes.success, true);
+      const rtWarn = findDiagnostic(litRes.diagnostics, 'GLOBAL_CSS_VARS_REQUIRE_RUNTIME_VERIFICATION');
+      assert.ok(rtWarn);
+      assert.equal(rtWarn.level, 'warning');
+      assert.equal(rtWarn.scope, 'global');
+      assert.equal(rtWarn.requiresRuntimeVerification, true);
+      assert.match(rtWarn.message, /runtime before\/after verification/i);
+      assert.deepEqual(rtWarn.details.variables, ['--brand']);
+
+      // When per-variable runtime-verification warnings already exist, do NOT duplicate.
+      const warnRes = compilePlan(
+        {
+          version: PLAN_VERSION,
+          intent: 'Unresolved variable already flagged',
+          global: { cssVariables: { '--missing': 'var(--nope)' } },
+          operations: [],
+        },
+        blueprint
+      );
+      assert.equal(warnRes.success, true);
+      assert.ok(findDiagnostic(warnRes.diagnostics, 'GLOBAL_CSS_VAR_UNRESOLVED'));
+      assert.equal(findDiagnostic(warnRes.diagnostics, 'GLOBAL_CSS_VARS_REQUIRE_RUNTIME_VERIFICATION'), undefined);
+
+      // Round-trip serialization preserves runtime-verification diagnostic.
+      assert.deepEqual(deserializeCompileResult(serializeCompileResult(litRes)), litRes);
+    });
+
+    it('preserves targetTier on target-aware diagnostics through serialization without fabricating it globally', () => {
+      const bp = createTestBlueprint({
+        root: 'e1',
+        nodes: {
+          e1: { t: 'body', c: ['e2'] },
+          e2: { t: 'button', r: 'button', ik: 'button' },
+        },
+      });
+      const res = compilePlan(
+        {
+          version: PLAN_VERSION,
+          intent: 'Dim button and define global var',
+          global: { cssVariables: { '--brand': '#2563eb' } },
+          operations: [{ op: 'style', target: 'e2', set: { opacity: '0.2' } }],
+        },
+        bp
+      );
+      assert.equal(res.success, false);
+      const opErr = findDiagnostic(res.diagnostics, 'INTERACTIVE_LOW_OPACITY');
+      assert.ok(opErr);
+      assert.equal(opErr.targetTier, 'interactive');
+
+      const rtWarn = findDiagnostic(res.diagnostics, 'GLOBAL_CSS_VARS_REQUIRE_RUNTIME_VERIFICATION');
+      assert.ok(rtWarn);
+      assert.equal('targetTier' in rtWarn, false);
+
+      const rt = deserializeCompileResult(serializeCompileResult(res));
+      assert.deepEqual(rt, res);
+      assert.equal(findDiagnostic(rt.diagnostics, 'INTERACTIVE_LOW_OPACITY').targetTier, 'interactive');
+    });
+
+    it('fails closed on falsy or malformed blueprint protection metadata (p)', () => {
+      for (const badP of ['', false, undefined, 0, 'unknown']) {
+        const bp = createTestBlueprint({
+          root: 'e1',
+          nodes: {
+            e1: { t: 'body', c: ['e2'] },
+            e2: { t: 'div', p: badP },
+          },
+        });
+        const res = compilePlan(
+          createCompilerTestPlan([{ op: 'style', target: 'e2', set: { color: 'red' } }]),
+          bp
+        );
+        assert.equal(res.success, false, `Expected failure for p=${JSON.stringify(badP)}`);
+        const err = findDiagnostic(res.diagnostics, 'INVALID_TARGET_PROTECTION');
+        assert.ok(err, `Expected INVALID_TARGET_PROTECTION for p=${JSON.stringify(badP)}`);
+      }
+
+      // Explicit null remains unprotected.
+      const nullPBp = createTestBlueprint({
+        root: 'e1',
+        nodes: {
+          e1: { t: 'body', c: ['e2'] },
+          e2: { t: 'div', p: null },
+        },
+      });
+      const nullPRes = compilePlan(
+        createCompilerTestPlan([{ op: 'style', target: 'e2', set: { color: 'red' } }]),
+        nullPBp
+      );
+      assert.equal(nullPRes.success, true);
+    });
+
+    it('merges diagnostic details deterministically and keeps repeated compilations identical', () => {
+      // Duplicate setAttr ops merge into one CONFLICT_DUPLICATE_ATTR preserving earliest firstOperationIndex.
+      const dupAttrPlan = createCompilerTestPlan([
+        { op: 'setAttr', target: 'e2', attrs: { 'data-testid': 'a' } },
+        { op: 'setAttr', target: 'e2', attrs: { 'data-testid': 'b' } },
+        { op: 'setAttr', target: 'e2', attrs: { 'data-testid': 'c' } },
+      ]);
+      const dupAttrRes = compilePlan(dupAttrPlan, blueprint);
+      const dupWarnings = dupAttrRes.diagnostics.filter((d) => d.code === 'CONFLICT_DUPLICATE_ATTR');
+      assert.equal(dupWarnings.length, 1);
+      assert.equal(dupWarnings[0].operationIndex, 1);
+      assert.equal(dupWarnings[0].details.firstOperationIndex, 0);
+
+      // Single-op + merged COMBINED_BOX_COLLAPSE merges distinct contributing properties cleanly.
+      const multiBoxPlan = createCompilerTestPlan([
+        { op: 'style', target: 'e2', set: { width: '0px', overflow: 'hidden' } },
+        { op: 'style', target: 'e2', set: { height: '0px', overflow: 'hidden', padding: '8px' } },
+      ]);
+      const boxA = compilePlan(multiBoxPlan, blueprint);
+      const boxB = compilePlan(multiBoxPlan, blueprint);
+      assert.deepEqual(boxA, boxB);
+      assert.equal(JSON.stringify(boxA), JSON.stringify(boxB));
+      const boxErrs = boxA.diagnostics.filter((d) => d.code === 'COMBINED_BOX_COLLAPSE');
+      assert.equal(boxErrs.length, 1);
+      assert.equal(boxErrs[0].operationIndex, 0);
+      assert.deepEqual(boxErrs[0].operationIds, ['style-0', 'style-1']);
+      assert.deepEqual(boxErrs[0].details.properties, ['height', 'overflow', 'width']);
+
+      // Single instruction combining multiple destructive and combined properties still catches all.
+      const singleMulti = compilePlan(
+        createCompilerTestPlan([
+          {
+            op: 'style',
+            target: 'e2',
+            set: {
+              display: 'none',
+              visibility: 'hidden',
+              opacity: '0',
+              width: '0px',
+              overflow: 'hidden',
+              color: '#111111',
+              backgroundColor: '#111111',
+              position: 'fixed',
+              top: '-5000px',
+            },
+          },
+        ]),
+        blueprint
+      );
+      assert.equal(singleMulti.success, false);
+      for (const code of [
+        'DESTRUCTIVE_DISPLAY_NONE',
+        'DESTRUCTIVE_VISIBILITY_HIDDEN',
+        'DESTRUCTIVE_OPACITY_ZERO',
+        'COMBINED_BOX_COLLAPSE',
+        'COMBINED_SAME_COLOR_CONCEALMENT',
+        'COMBINED_OFFSCREEN_POSITIONING',
+      ]) {
+        assert.ok(findDiagnostic(singleMulti.diagnostics, code), `Expected ${code}`);
+      }
+    });
+  });
 });

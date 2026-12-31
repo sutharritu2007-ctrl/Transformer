@@ -1080,4 +1080,1354 @@ describe('transform-engine.js', () => {
       }
     });
   });
+
+  describe('Preservation-policy preflight enforcement (Stage 3D.2C.3)', () => {
+    function makeMeta(overrides = {}) {
+      return {
+        tier: 'interactive',
+        hasOwnText: false,
+        hasInteractiveDescendant: false,
+        hasContentDescendant: false,
+        isAccessibilityHidden: false,
+        isExplicitlyDecorative: false,
+        protect: null,
+        complete: true,
+        ...overrides,
+      };
+    }
+
+    function makeCraftedCompileResult(f, instructions, global = {}) {
+      return {
+        success: true,
+        instructions: instructions.map((instr, idx) => ({
+          order: idx,
+          sourceIndex: idx,
+          ...instr,
+        })),
+        global,
+        diagnostics: [],
+        blueprintMetadata: {
+          version: '0.1',
+          epoch: f.epoch,
+          host: f.host,
+          title: 'Crafted',
+          viewport: [1200, 900],
+          colorScheme: 'light',
+          root: 'e1',
+          elementCount: 5,
+        },
+      };
+    }
+
+    it('uses live registry getMeta() for interactive/content-bearing targets and allows genuine decorative only', () => {
+      const f = createFixture();
+      // e2 = interactive button, e3 = content-bearing text, e6 = verified decorative div
+      const decoEl = createFakeElement('div');
+      const e6 = f.registry.assign(decoEl);
+      f.registry.setMeta('e2', makeMeta({ tier: 'interactive', hasOwnText: true }));
+      f.registry.setMeta('e3', makeMeta({ tier: 'content-bearing', hasOwnText: true }));
+      f.registry.setMeta(e6, makeMeta({ tier: 'decorative', isExplicitlyDecorative: true }));
+
+      // Interactive low opacity rejected atomically before any mutation
+      const dimBtn = makeCraftedCompileResult(f, [
+        { id: 'style-0', type: 'style', targetId: 'e3', payload: { color: 'green' } },
+        { id: 'style-1', type: 'style', targetId: 'e2', payload: { opacity: '0.2' } },
+      ]);
+      const dimReport = applyTransformation(dimBtn, {
+        registry: f.registry,
+        expectedEpoch: f.epoch,
+        expectedHost: f.host,
+        rootElement: f.rootEl,
+      });
+      assert.equal(dimReport.success, false);
+      assert.equal(dimReport.phase, 'preflight');
+      assert.equal(dimReport.error.code, 'PRESERVATION_POLICY_VIOLATION');
+      assert.equal(dimReport.undoRecord, null);
+      assert.equal(f.boxEl.style.getPropertyValue('color'), '', 'sibling safe op must not run on preflight rejection');
+      const opErr = dimReport.diagnostics.find((d) => d.code === 'INTERACTIVE_LOW_OPACITY');
+      assert.ok(opErr);
+      assert.equal(opErr.targetTier, 'interactive');
+      assert.equal(opErr.evidenceStatus, 'known-complete');
+      assert.deepEqual(opErr.operationIds, ['style-1']);
+
+      // Content-bearing tiny fontSize rejected
+      const tinyText = makeCraftedCompileResult(f, [
+        { id: 'style-0', type: 'style', targetId: 'e3', payload: { fontSize: '4px' } },
+      ]);
+      const tinyReport = applyTransformation(tinyText, {
+        registry: f.registry,
+        expectedEpoch: f.epoch,
+        expectedHost: f.host,
+        rootElement: f.rootEl,
+      });
+      assert.equal(tinyReport.success, false);
+      assert.equal(tinyReport.error.code, 'PRESERVATION_POLICY_VIOLATION');
+      assert.ok(tinyReport.diagnostics.some((d) => d.code === 'TEXT_TOO_SMALL' && d.targetTier === 'content-bearing'));
+
+      // Genuine verified decorative element in registry permits display: none as warning-only
+      const decoHide = makeCraftedCompileResult(f, [
+        { id: 'style-0', type: 'style', targetId: e6, payload: { display: 'none' } },
+      ]);
+      const decoReport = applyTransformation(decoHide, {
+        registry: f.registry,
+        expectedEpoch: f.epoch,
+        expectedHost: f.host,
+        rootElement: f.rootEl,
+      });
+      assert.equal(decoReport.success, true);
+      assert.equal(decoReport.status, 'applied');
+      assert.equal(decoEl.style.getPropertyValue('display'), 'none');
+      assert.ok(decoReport.diagnostics.some((d) => d.code === 'DESTRUCTIVE_DISPLAY_NONE' && d.level === 'warning' && d.targetTier === 'decorative'));
+    });
+
+    it('never trusts decorative metadata embedded in CompileResult or blueprint fields', () => {
+      const f = createFixture();
+      // Registry has NO metadata for e3 (and no decorative status).
+      const crafted = makeCraftedCompileResult(f, [
+        { id: 'style-0', type: 'style', targetId: 'e3', payload: { display: 'none' } },
+      ]);
+      crafted.targetMeta = {
+        e3: makeMeta({ tier: 'decorative', isExplicitlyDecorative: true }),
+      };
+      crafted.blueprintMetadata.targetMeta = {
+        e3: makeMeta({ tier: 'decorative', isExplicitlyDecorative: true }),
+      };
+
+      const report = applyTransformation(crafted, {
+        registry: f.registry,
+        expectedEpoch: f.epoch,
+        expectedHost: f.host,
+        rootElement: f.rootEl,
+      });
+      assert.equal(report.success, false);
+      assert.equal(report.phase, 'preflight');
+      assert.equal(report.error.code, 'PRESERVATION_POLICY_VIOLATION');
+      assert.equal(report.undoRecord, null);
+      assert.equal(f.boxEl.style.getPropertyValue('display'), '');
+      const err = report.diagnostics.find((d) => d.code === 'DESTRUCTIVE_DISPLAY_NONE');
+      assert.ok(err);
+      assert.equal(err.level, 'error');
+      assert.equal(err.evidenceStatus, 'unknown');
+    });
+
+    it('fails closed on missing, incomplete, protected, malformed, and throwing registry.getMeta()', () => {
+      const cases = [
+        { name: 'missing getMeta', reg: (f) => ({ epoch: f.epoch, resolve: (id) => f.registry.resolve(id) }), expectedStatus: 'unknown' },
+        { name: 'returns null', reg: (f) => ({ epoch: f.epoch, resolve: (id) => f.registry.resolve(id), getMeta: () => null }), expectedStatus: 'unknown' },
+        { name: 'returns malformed', reg: (f) => ({ epoch: f.epoch, resolve: (id) => f.registry.resolve(id), getMeta: () => ({ tier: 'decorative', complete: false, protect: null }) }), expectedStatus: 'unknown' },
+        { name: 'throws', reg: (f) => ({ epoch: f.epoch, resolve: (id) => f.registry.resolve(id), getMeta: () => { throw new Error('meta boom'); } }), expectedStatus: 'unknown' },
+        { name: 'incomplete meta', reg: (f) => ({ epoch: f.epoch, resolve: (id) => f.registry.resolve(id), getMeta: () => makeMeta({ tier: null, complete: false }) }), expectedStatus: 'incomplete' },
+        { name: 'protected meta', reg: (f) => ({ epoch: f.epoch, resolve: (id) => f.registry.resolve(id), getMeta: () => makeMeta({ tier: 'interactive', protect: 'sensitive', complete: true }) }), expectedStatus: 'incomplete' },
+        { name: 'missing protect key', reg: (f) => ({ epoch: f.epoch, resolve: (id) => f.registry.resolve(id), getMeta: () => { const m = makeMeta({ tier: 'decorative', isExplicitlyDecorative: true }); delete m.protect; return m; } }), expectedStatus: 'unknown' },
+      ];
+
+      for (const tc of cases) {
+        const f = createFixture();
+        const crafted = makeCraftedCompileResult(f, [
+          { id: 'style-0', type: 'style', targetId: 'e3', payload: { display: 'none' } },
+        ]);
+        const report = applyTransformation(crafted, {
+          registry: tc.reg(f),
+          expectedEpoch: f.epoch,
+          expectedHost: f.host,
+          rootElement: f.rootEl,
+        });
+        assert.equal(report.success, false, tc.name);
+        assert.equal(report.error.code, 'PRESERVATION_POLICY_VIOLATION', tc.name);
+        assert.equal(report.undoRecord, null, tc.name);
+        assert.equal(f.boxEl.style.getPropertyValue('display'), '', tc.name);
+        const err = report.diagnostics.find((d) => d.code === 'DESTRUCTIVE_DISPLAY_NONE');
+        assert.ok(err, tc.name);
+        assert.equal(err.evidenceStatus, tc.expectedStatus, tc.name);
+      }
+    });
+
+    it('rejects single-op and multi-op combined style violations and preserves earlier errors on reversal', () => {
+      const f = createFixture();
+      // Single-op combined box collapse + same-color concealment
+      const single = makeCraftedCompileResult(f, [
+        {
+          id: 'style-0',
+          type: 'style',
+          targetId: 'e3',
+          payload: { width: '0px', overflow: 'hidden', color: '#222222', backgroundColor: '#222222' },
+        },
+      ]);
+      const singleReport = applyTransformation(single, {
+        registry: f.registry,
+        expectedEpoch: f.epoch,
+        expectedHost: f.host,
+        rootElement: f.rootEl,
+      });
+      assert.equal(singleReport.success, false);
+      assert.equal(singleReport.error.code, 'PRESERVATION_POLICY_VIOLATION');
+      assert.ok(singleReport.diagnostics.some((d) => d.code === 'COMBINED_BOX_COLLAPSE'));
+      assert.ok(singleReport.diagnostics.some((d) => d.code === 'COMBINED_SAME_COLOR_CONCEALMENT'));
+      assert.equal(f.boxEl.style.getPropertyValue('width'), '');
+
+      // Multi-op split box collapse with unrelated padding op (must exclude style-2)
+      const split = makeCraftedCompileResult(f, [
+        { id: 'style-0', type: 'style', targetId: 'e3', payload: { width: '0px' } },
+        { id: 'style-1', type: 'style', targetId: 'e3', payload: { overflow: 'hidden' } },
+        { id: 'style-2', type: 'style', targetId: 'e3', payload: { padding: '12px' } },
+      ]);
+      const splitReport = applyTransformation(split, {
+        registry: f.registry,
+        expectedEpoch: f.epoch,
+        expectedHost: f.host,
+        rootElement: f.rootEl,
+      });
+      assert.equal(splitReport.success, false);
+      const boxErr = splitReport.diagnostics.find((d) => d.code === 'COMBINED_BOX_COLLAPSE');
+      assert.ok(boxErr);
+      assert.equal(boxErr.operationIndex, 0);
+      assert.deepEqual(boxErr.operationIds, ['style-0', 'style-1']);
+      assert.deepEqual(boxErr.details.properties, ['overflow', 'width']);
+      assert.equal(f.boxEl.style.getPropertyValue('padding'), '4px', 'must not mutate padding on rejection');
+
+      // Reversal does NOT erase earlier destructive display: none
+      const reversed = makeCraftedCompileResult(f, [
+        { id: 'style-0', type: 'style', targetId: 'e3', payload: { display: 'none' } },
+        { id: 'style-1', type: 'style', targetId: 'e3', payload: { display: 'flex' } },
+      ]);
+      const revReport = applyTransformation(reversed, {
+        registry: f.registry,
+        expectedEpoch: f.epoch,
+        expectedHost: f.host,
+        rootElement: f.rootEl,
+      });
+      assert.equal(revReport.success, false);
+      assert.equal(revReport.error.code, 'PRESERVATION_POLICY_VIOLATION');
+      assert.ok(revReport.diagnostics.some((d) => d.code === 'DESTRUCTIVE_DISPLAY_NONE' && d.operationIds[0] === 'style-0'));
+      assert.equal(f.boxEl.style.getPropertyValue('display'), '');
+    });
+
+    it('evaluates combined attribute accessibility degradations using live DOM attributes (ignoring caller extras)', () => {
+      const f = createFixture();
+      f.registry.setMeta('e2', makeMeta({ tier: 'interactive', hasOwnText: false }));
+
+      // e2 already has live DOM aria-hidden="true" from createFixture().
+      // Combining tabindex="-1" must trigger COMBINED_A11Y_HIDDEN_DEGRADATION using live DOM state.
+      const comboWithLive = makeCraftedCompileResult(f, [
+        { id: 'setAttr-0-0', type: 'setAttr', targetId: 'e2', payload: { name: 'tabindex', value: '-1' } },
+      ]);
+      comboWithLive.existingAttrs = { e2: {} }; // spoofed caller field must be ignored
+      const liveReport = applyTransformation(comboWithLive, {
+        registry: f.registry,
+        expectedEpoch: f.epoch,
+        expectedHost: f.host,
+        rootElement: f.rootEl,
+      });
+      assert.equal(liveReport.success, false);
+      assert.equal(liveReport.error.code, 'PRESERVATION_POLICY_VIOLATION');
+      assert.equal(liveReport.undoRecord, null);
+      assert.equal(f.buttonEl.hasAttribute('tabindex'), false);
+      const comboErr = liveReport.diagnostics.find((d) => d.code === 'COMBINED_A11Y_HIDDEN_DEGRADATION');
+      assert.ok(comboErr);
+      assert.deepEqual(comboErr.details.existingStateAttrs, ['aria-hidden']);
+      assert.deepEqual(comboErr.operationIds, ['setAttr-0-0']);
+
+      // Reversing aria-hidden still blocks per-op DESTRUCTIVE_ARIA_HIDDEN
+      const f2 = createFixture();
+      f2.registry.setMeta('e2', makeMeta({ tier: 'interactive', hasOwnText: false }));
+      const revAttr = makeCraftedCompileResult(f2, [
+        { id: 'setAttr-0-0', type: 'setAttr', targetId: 'e2', payload: { name: 'aria-hidden', value: 'true' } },
+        { id: 'setAttr-1-0', type: 'setAttr', targetId: 'e2', payload: { name: 'aria-hidden', value: 'false' } },
+      ]);
+      const revAttrReport = applyTransformation(revAttr, {
+        registry: f2.registry,
+        expectedEpoch: f2.epoch,
+        expectedHost: f2.host,
+        rootElement: f2.rootEl,
+      });
+      assert.equal(revAttrReport.success, false);
+      assert.ok(revAttrReport.diagnostics.some((d) => d.code === 'DESTRUCTIVE_ARIA_HIDDEN'));
+      assert.equal(f2.buttonEl.getAttribute('aria-hidden'), 'true');
+
+      // Does not inspect attributes on protected elements
+      let protectedAttrRead = false;
+      const origGetAttr = f2.passwordEl.getAttribute.bind(f2.passwordEl);
+      f2.passwordEl.getAttribute = (name) => {
+        protectedAttrRead = true;
+        return origGetAttr(name);
+      };
+      const onProtected = makeCraftedCompileResult(f2, [
+        { id: 'setAttr-0-0', type: 'setAttr', targetId: 'e5', payload: { name: 'data-testid', value: 'x' } },
+      ]);
+      const protReport = applyTransformation(onProtected, {
+        registry: f2.registry,
+        expectedEpoch: f2.epoch,
+        expectedHost: f2.host,
+        rootElement: f2.rootEl,
+      });
+      assert.equal(protReport.success, false);
+      assert.equal(protectedAttrRead, false, 'must not read live attributes from protected elements');
+    });
+
+    it('rejects global CSS variable cycles/malformed atomically and allows raw tokens + warning-only runtime verification', () => {
+      const f = createFixture();
+      const badGlobal = makeCraftedCompileResult(
+        f,
+        [{ id: 'style-0', type: 'style', targetId: 'e1', payload: { color: 'green' } }],
+        {
+          colorScheme: 'dark',
+          cssVariables: {
+            '--a': 'var(--b)',
+            '--b': 'var(--a)',
+            '--bad': 'var(--x, )',
+          },
+        }
+      );
+      const badReport = applyTransformation(badGlobal, {
+        registry: f.registry,
+        expectedEpoch: f.epoch,
+        expectedHost: f.host,
+        rootElement: f.rootEl,
+      });
+      assert.equal(badReport.success, false);
+      assert.equal(badReport.phase, 'preflight');
+      assert.equal(badReport.error.code, 'PRESERVATION_POLICY_VIOLATION');
+      assert.equal(badReport.undoRecord, null);
+      assert.ok(badReport.diagnostics.some((d) => d.code === 'GLOBAL_CSS_VAR_CYCLE' && d.scope === 'global'));
+      assert.ok(badReport.diagnostics.some((d) => d.code === 'GLOBAL_CSS_VAR_MALFORMED' && d.scope === 'global'));
+      // Zero mutations across BOTH global rootElement and element instructions
+      assert.equal(f.rootEl.getAttribute('style'), '--existing: #333;');
+      assert.equal(f.bodyEl.hasAttribute('style'), false);
+
+      // Raw tokens (none, transparent, 0, 0px) + class op succeed with explicit runtime-verification flags
+      const warnOnly = makeCraftedCompileResult(
+        f,
+        [{ id: 'addClass-0', type: 'addClass', targetId: 'e3', payload: { className: 'themed' } }],
+        {
+          cssVariables: {
+            '--border': 'none',
+            '--bg': 'transparent',
+            '--gap': '0',
+            '--pad': '0px',
+          },
+        }
+      );
+      const warnReport = applyTransformation(warnOnly, {
+        registry: f.registry,
+        expectedEpoch: f.epoch,
+        expectedHost: f.host,
+        rootElement: f.rootEl,
+      });
+      assert.equal(warnReport.success, true);
+      assert.equal(warnReport.status, 'applied');
+      assert.equal(warnReport.requiresRuntimeVerification, true);
+      assert.ok(warnReport.diagnostics.some((d) => d.code === 'GLOBAL_CSS_VARS_REQUIRE_RUNTIME_VERIFICATION' && d.scope === 'global' && d.requiresRuntimeVerification === true));
+      assert.ok(warnReport.diagnostics.some((d) => d.code === 'CLASS_OP_REQUIRES_RUNTIME_VERIFICATION' && d.targetId === 'e3' && d.requiresRuntimeVerification === true));
+      assert.equal(f.boxEl.classList.contains('themed'), true);
+      assert.ok(warnReport.undoRecord);
+    });
+  });
+
+  describe('Runtime verification and scoped rollback (Stage 3D.2C.4)', () => {
+    function makeMeta(overrides = {}) {
+      return {
+        tier: 'content-bearing',
+        hasOwnText: true,
+        hasInteractiveDescendant: false,
+        hasContentDescendant: false,
+        isAccessibilityHidden: false,
+        isExplicitlyDecorative: false,
+        protect: null,
+        complete: true,
+        ...overrides,
+      };
+    }
+
+    function makeCompiled(f, instructions, global = {}) {
+      return {
+        success: true,
+        instructions: instructions.map((instr, idx) => ({ order: idx, sourceIndex: idx, ...instr })),
+        global,
+        diagnostics: [],
+        blueprintMetadata: {
+          version: '0.1',
+          epoch: f.epoch,
+          host: f.host,
+          title: 'Verify',
+          viewport: [1200, 900],
+          colorScheme: 'light',
+          root: 'e1',
+          elementCount: 5,
+        },
+      };
+    }
+
+    function attachRect(el, rectFn) {
+      el.getBoundingClientRect = rectFn;
+    }
+
+    function makeComputedFn(mapFn) {
+      return (el) => {
+        const props = mapFn(el);
+        return {
+          getPropertyValue: (name) => props[name] ?? '',
+        };
+      };
+    }
+
+    it('detects class-induced display:none, rolls back only the regressed target, and keeps unrelated mutation undoable', () => {
+      const f = createFixture();
+      f.registry.setMeta('e2', makeMeta({ tier: 'interactive' }));
+      f.registry.setMeta('e3', makeMeta({ tier: 'content-bearing' }));
+      attachRect(f.buttonEl, () => ({ left: 10, top: 10, right: 110, bottom: 50, width: 100, height: 40 }));
+      attachRect(f.boxEl, () => (
+        f.boxEl.classList.contains('hide-via-css')
+          ? { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }
+          : { left: 10, top: 60, right: 210, bottom: 160, width: 200, height: 100 }
+      ));
+
+      const getComputedStyle = makeComputedFn((el) => {
+        if (el === f.boxEl && el.classList.contains('hide-via-css')) {
+          return { display: 'none', visibility: 'visible', opacity: '1', color: 'rgb(0, 0, 0)', 'background-color': 'rgb(255, 255, 255)', position: 'static', 'z-index': 'auto', 'pointer-events': 'auto' };
+        }
+        return { display: 'block', visibility: 'visible', opacity: '1', color: 'rgb(0, 0, 0)', 'background-color': 'rgb(255, 255, 255)', position: 'static', 'z-index': 'auto', 'pointer-events': 'auto' };
+      });
+
+      const compiled = makeCompiled(f, [
+        { id: 'addClass-0', type: 'addClass', targetId: 'e2', payload: { className: 'safe-btn' } },
+        { id: 'addClass-1', type: 'addClass', targetId: 'e3', payload: { className: 'hide-via-css' } },
+      ]);
+
+      const report = applyTransformation(compiled, {
+        registry: f.registry,
+        expectedEpoch: f.epoch,
+        expectedHost: f.host,
+        rootElement: f.rootEl,
+        getComputedStyle,
+        viewportWidth: 1200,
+        viewportHeight: 900,
+      });
+
+      assert.equal(report.success, false, 'verification failure must never report clean success');
+      assert.equal(report.status, 'partial');
+      assert.equal(report.verification.status, 'rolled-back');
+      assert.ok(report.verification.findings.some((x) => x.targetId === 'e3' && x.severity === 'confirmed' && x.code === 'RUNTIME_DISPLAY_NONE'));
+      assert.equal(report.verification.rollbacks.length, 1);
+      assert.equal(report.verification.rollbacks[0].targetId, 'e3');
+      assert.equal(report.verification.rollbacks[0].status, 'rolled-back');
+      // e3 rolled back, e2 preserved
+      assert.equal(f.boxEl.classList.contains('hide-via-css'), false);
+      assert.equal(f.buttonEl.classList.contains('safe-btn'), true);
+      assert.ok(report.undoRecord);
+      assert.equal(report.undoRecord.elements.length, 1);
+      assert.equal(report.undoRecord.elements[0].targetId, 'e2');
+
+      const undo = undoTransformation(report.undoRecord);
+      assert.equal(undo.success, true);
+      assert.equal(f.buttonEl.classList.contains('safe-btn'), false);
+    });
+
+    it('detects visibility, opacity, collapsed dimensions, same-color, and offscreen regressions and ignores already-hidden baselines', () => {
+      const f = createFixture();
+      const alreadyHidden = createFakeElement('div');
+      const e6 = f.registry.assign(alreadyHidden);
+      f.registry.setMeta('e3', makeMeta());
+      f.registry.setMeta(e6, makeMeta());
+
+      attachRect(alreadyHidden, () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }));
+      attachRect(f.boxEl, () => {
+        if (f.boxEl.classList.contains('collapse')) return { left: 10, top: 60, right: 10, bottom: 60, width: 0, height: 0 };
+        if (f.boxEl.classList.contains('offscreen')) return { left: -3000, top: 60, right: -2800, bottom: 160, width: 200, height: 100 };
+        return { left: 10, top: 60, right: 210, bottom: 160, width: 200, height: 100 };
+      });
+
+      const getComputedStyle = makeComputedFn((el) => {
+        if (el === alreadyHidden) {
+          return { display: 'none', visibility: 'hidden', opacity: '0', color: 'rgb(0,0,0)', 'background-color': 'rgb(0,0,0)', position: 'static', 'z-index': 'auto' };
+        }
+        if (el.classList.contains('hide-vis')) {
+          return { display: 'block', visibility: 'hidden', opacity: '1', color: 'rgb(0,0,0)', 'background-color': 'rgb(255,255,255)', position: 'static', 'z-index': 'auto' };
+        }
+        if (el.classList.contains('hide-op')) {
+          return { display: 'block', visibility: 'visible', opacity: '0', color: 'rgb(0,0,0)', 'background-color': 'rgb(255,255,255)', position: 'static', 'z-index': 'auto' };
+        }
+        if (el.classList.contains('same-col')) {
+          return { display: 'block', visibility: 'visible', opacity: '1', color: 'rgb(17, 17, 17)', 'background-color': 'rgb(17, 17, 17)', position: 'static', 'z-index': 'auto' };
+        }
+        return { display: 'block', visibility: 'visible', opacity: '1', color: 'rgb(0,0,0)', 'background-color': 'rgb(255,255,255)', position: el.classList.contains('offscreen') ? 'fixed' : 'static', 'z-index': 'auto' };
+      });
+
+      // Already-hidden target must NOT trigger a regression
+      const okHidden = applyTransformation(
+        makeCompiled(f, [{ id: 'addClass-0', type: 'addClass', targetId: e6, payload: { className: 'noop-hidden' } }]),
+        { registry: f.registry, expectedEpoch: f.epoch, expectedHost: f.host, rootElement: f.rootEl, getComputedStyle, viewportWidth: 1200, viewportHeight: 900 }
+      );
+      assert.equal(okHidden.success, true);
+      assert.equal(okHidden.verification.status, 'passed');
+      assert.equal(okHidden.verification.confirmedCount, 0);
+
+      for (const [cls, expectedCode] of [
+        ['hide-vis', 'RUNTIME_VISIBILITY_HIDDEN'],
+        ['hide-op', 'RUNTIME_OPACITY_ZERO'],
+        ['collapse', 'RUNTIME_BOX_COLLAPSED'],
+        ['same-col', 'RUNTIME_SAME_COLOR_CONCEALMENT'],
+        ['offscreen', 'RUNTIME_OFFSCREEN_DISPLACEMENT'],
+      ]) {
+        const r = applyTransformation(
+          makeCompiled(f, [{ id: 'addClass-0', type: 'addClass', targetId: 'e3', payload: { className: cls } }]),
+          { registry: f.registry, expectedEpoch: f.epoch, expectedHost: f.host, rootElement: f.rootEl, getComputedStyle, viewportWidth: 1200, viewportHeight: 900 }
+        );
+        assert.equal(r.success, false, cls);
+        assert.equal(r.status, 'rolled-back', cls);
+        assert.equal(r.undoRecord, null, cls);
+        assert.equal(f.boxEl.classList.contains(cls), false, cls);
+        assert.ok(r.verification.findings.some((x) => x.code === expectedCode && x.severity === 'confirmed'), cls);
+      }
+    });
+
+    it('detects global CSS variable regression, rolls back ONLY owned vars, and preserves unrelated root inline edits', () => {
+      const f = createFixture();
+      f.registry.setMeta('e3', makeMeta());
+      attachRect(f.boxEl, () => ({ left: 10, top: 60, right: 210, bottom: 160, width: 200, height: 100 }));
+      attachRect(f.rootEl, () => ({ left: 0, top: 0, right: 1200, bottom: 900, width: 1200, height: 900 }));
+
+      // Simulate site CSS consuming --brand to match fg color AND an unrelated external root var added mid-apply
+      const origSetProperty = f.rootEl.style.setProperty.bind(f.rootEl.style);
+      f.rootEl.style.setProperty = (prop, value, priority) => {
+        origSetProperty(prop, value, priority);
+        if (prop === '--brand') {
+          origSetProperty('--user-custom', 'pink');
+        }
+      };
+
+      const getComputedStyle = makeComputedFn((el) => {
+        if (el === f.boxEl && f.rootEl.style.getPropertyValue('--brand') === '#111111') {
+          return { display: 'block', visibility: 'visible', opacity: '1', color: 'rgb(17, 17, 17)', 'background-color': 'rgb(17, 17, 17)', position: 'static', 'z-index': 'auto' };
+        }
+        return { display: 'block', visibility: 'visible', opacity: '1', color: 'rgb(17, 17, 17)', 'background-color': 'rgb(255, 255, 255)', position: 'static', 'z-index': 'auto' };
+      });
+
+      const compiled = makeCompiled(
+        f,
+        [{ id: 'addClass-0', type: 'addClass', targetId: 'e3', payload: { className: 'themed' } }],
+        { cssVariables: { '--brand': '#111111' } }
+      );
+
+      const report = applyTransformation(compiled, {
+        registry: f.registry,
+        expectedEpoch: f.epoch,
+        expectedHost: f.host,
+        rootElement: f.rootEl,
+        getComputedStyle,
+        viewportWidth: 1200,
+        viewportHeight: 900,
+      });
+
+      assert.equal(report.success, false);
+      assert.equal(report.verification.status, 'rolled-back');
+      // Only --brand rolled back; --existing and externally added --user-custom preserved!
+      assert.equal(f.rootEl.style.getPropertyValue('--brand'), '');
+      assert.equal(f.rootEl.style.getPropertyValue('--existing'), '#333');
+      assert.equal(f.rootEl.style.getPropertyValue('--user-custom'), 'pink');
+      assert.ok(report.verification.rollbacks.some((r) => r.scope === 'global' && r.status === 'rolled-back'));
+      assert.ok(report.verification.findings.some((x) => x.code === 'RUNTIME_GLOBAL_CONSUMERS_UNVERIFIED' && x.severity === 'unverifiable'));
+    });
+
+    it('reports rollback-conflict without overwriting an external style edit on a regressed target', () => {
+      const f = createFixture();
+      f.registry.setMeta('e3', makeMeta());
+      attachRect(f.boxEl, () => ({ left: 10, top: 60, right: 210, bottom: 160, width: 200, height: 100 }));
+
+      // Simulate an external script mutating inline style AFTER our style write finished
+      // (during the post-mutation verification read, right before rollback).
+      let extDone = false;
+      const getComputedStyle = makeComputedFn((el) => {
+        if (el === f.boxEl && el.style.getPropertyValue('color') === 'red') {
+          if (!extDone) {
+            extDone = true;
+            f.boxEl.style.setProperty('font-weight', 'bold');
+          }
+          return { display: 'block', visibility: 'hidden', opacity: '1', color: 'rgb(255,0,0)', 'background-color': 'rgb(255,255,255)', position: 'static', 'z-index': 'auto' };
+        }
+        return { display: 'block', visibility: 'visible', opacity: '1', color: 'rgb(0,0,0)', 'background-color': 'rgb(255,255,255)', position: 'static', 'z-index': 'auto' };
+      });
+
+      const report = applyTransformation(
+        makeCompiled(f, [{ id: 'style-0', type: 'style', targetId: 'e3', payload: { color: 'red' } }]),
+        { registry: f.registry, expectedEpoch: f.epoch, expectedHost: f.host, rootElement: f.rootEl, getComputedStyle, viewportWidth: 1200, viewportHeight: 900 }
+      );
+
+      assert.equal(report.success, false);
+      assert.equal(report.verification.status, 'rollback-conflict');
+      assert.equal(f.boxEl.style.getPropertyValue('font-weight'), 'bold', 'must not overwrite external edit');
+      assert.equal(report.verification.rollbacks[0].results[0].error.code, 'ROLLBACK_STYLE_CONFLICT');
+    });
+
+    it('reports suspicious for interactive low-opacity / decorative hiding and unverifiable when observation APIs are absent', () => {
+      const f = createFixture();
+      const decoEl = createFakeElement('div');
+      const e6 = f.registry.assign(decoEl);
+      f.registry.setMeta('e2', makeMeta({ tier: 'interactive' }));
+      f.registry.setMeta(e6, makeMeta({ tier: 'decorative', hasOwnText: false, isExplicitlyDecorative: true }));
+      attachRect(f.buttonEl, () => ({ left: 10, top: 10, right: 110, bottom: 50, width: 100, height: 40 }));
+      attachRect(decoEl, () => ({ left: 10, top: 200, right: 50, bottom: 240, width: 40, height: 40 }));
+
+      const getComputedStyle = makeComputedFn((el) => {
+        if (el === f.buttonEl && el.classList.contains('dim-it')) {
+          return { display: 'block', visibility: 'visible', opacity: '0.3', color: 'rgb(0,0,0)', 'background-color': 'rgb(255,255,255)', position: 'static', 'z-index': 'auto' };
+        }
+        if (el === decoEl && el.classList.contains('hide-deco')) {
+          return { display: 'none', visibility: 'visible', opacity: '1', color: 'rgb(0,0,0)', 'background-color': 'rgb(255,255,255)', position: 'static', 'z-index': 'auto' };
+        }
+        return { display: 'block', visibility: 'visible', opacity: '1', color: 'rgb(0,0,0)', 'background-color': 'rgb(255,255,255)', position: 'static', 'z-index': 'auto' };
+      });
+
+      const dimRep = applyTransformation(
+        makeCompiled(f, [{ id: 'addClass-0', type: 'addClass', targetId: 'e2', payload: { className: 'dim-it' } }]),
+        { registry: f.registry, expectedEpoch: f.epoch, expectedHost: f.host, rootElement: f.rootEl, getComputedStyle, viewportWidth: 1200, viewportHeight: 900 }
+      );
+      assert.equal(dimRep.success, true);
+      assert.equal(dimRep.verification.status, 'suspicious');
+      assert.ok(dimRep.verification.findings.some((x) => x.code === 'RUNTIME_INTERACTIVE_LOW_OPACITY' && x.severity === 'suspicious'));
+      assert.equal(f.buttonEl.classList.contains('dim-it'), true);
+
+      const decoRep = applyTransformation(
+        makeCompiled(f, [{ id: 'addClass-0', type: 'addClass', targetId: e6, payload: { className: 'hide-deco' } }]),
+        { registry: f.registry, expectedEpoch: f.epoch, expectedHost: f.host, rootElement: f.rootEl, getComputedStyle, viewportWidth: 1200, viewportHeight: 900 }
+      );
+      assert.equal(decoRep.success, true);
+      assert.equal(decoRep.verification.status, 'suspicious');
+      assert.ok(decoRep.verification.findings.some((x) => x.code === 'RUNTIME_DECORATIVE_HIDDEN' && x.severity === 'suspicious'));
+
+      // Without getComputedStyle/getBoundingClientRect, status must be 'unverifiable', never 'passed'
+      const plain = applyTransformation(
+        makeCompiled(f, [{ id: 'addClass-0', type: 'addClass', targetId: 'e3', payload: { className: 'plain' } }]),
+        { registry: f.registry, expectedEpoch: f.epoch, expectedHost: f.host, rootElement: f.rootEl }
+      );
+      assert.equal(plain.verification.status, 'unverifiable');
+      assert.ok(plain.verification.unverifiableCount >= 1);
+    });
+  });
+
+  describe('Conflict-safe class and attribute rollback (Stage 3D.2C.4.1)', () => {
+    function makeMeta(overrides = {}) {
+      return {
+        tier: 'content-bearing',
+        hasOwnText: true,
+        hasInteractiveDescendant: false,
+        hasContentDescendant: false,
+        isAccessibilityHidden: false,
+        isExplicitlyDecorative: false,
+        protect: null,
+        complete: true,
+        ...overrides,
+      };
+    }
+
+    function makeCompiled(f, instructions) {
+      return {
+        success: true,
+        instructions: instructions.map((instr, idx) => ({ order: idx, sourceIndex: idx, ...instr })),
+        global: {},
+        diagnostics: [],
+        blueprintMetadata: {
+          version: '0.1',
+          epoch: f.epoch,
+          host: f.host,
+          title: 'ConflictSafe',
+          viewport: [1200, 900],
+          colorScheme: 'light',
+          root: 'e1',
+          elementCount: 5,
+        },
+      };
+    }
+
+    function setupVerifiableBox(f, opts = {}) {
+      f.registry.setMeta('e3', makeMeta(opts.meta));
+      f.boxEl.getBoundingClientRect = () => ({ left: 10, top: 60, right: 210, bottom: 160, width: 200, height: 100 });
+      let verifyTriggered = false;
+      return (el) => {
+        const isAfter = el === f.boxEl && opts.isAfter && opts.isAfter(el);
+        if (isAfter && !verifyTriggered && opts.onVerify) {
+          verifyTriggered = true;
+          opts.onVerify(el);
+        }
+        const hidden = Boolean(isAfter && opts.hideAfter !== false);
+        return {
+          getPropertyValue: (name) => ({
+            display: hidden ? 'none' : 'block',
+            visibility: 'visible',
+            opacity: '1',
+            color: 'rgb(0,0,0)',
+            'background-color': 'rgb(255,255,255)',
+            position: 'static',
+            'z-index': 'auto',
+          }[name] ?? ''),
+        };
+      };
+    }
+
+    it('handles normal addClass and removeClass rollback cleanly', () => {
+      const f = createFixture();
+      f.boxEl.classList.add('keep-orig');
+      const getComputedStyle = setupVerifiableBox(f, {
+        isAfter: (el) => el.classList.contains('hide-add'),
+      });
+      const r = applyTransformation(
+        makeCompiled(f, [
+          { id: 'addClass-0', type: 'addClass', targetId: 'e3', payload: { className: 'hide-add' } },
+          { id: 'removeClass-1', type: 'removeClass', targetId: 'e3', payload: { className: 'keep-orig' } },
+        ]),
+        { registry: f.registry, expectedEpoch: f.epoch, expectedHost: f.host, rootElement: f.rootEl, getComputedStyle, viewportWidth: 1200, viewportHeight: 900 }
+      );
+      assert.equal(r.success, false);
+      assert.equal(r.status, 'rolled-back');
+      assert.equal(r.verification.status, 'rolled-back');
+      assert.equal(f.boxEl.classList.contains('hide-add'), false);
+      assert.equal(f.boxEl.classList.contains('keep-orig'), true);
+      assert.equal(r.undoRecord, null);
+    });
+
+    it('detects external class edits on rollback and preserves non-conflicting class restoration', () => {
+      // External removal after addClass + non-conflicting class still restored
+      const f1 = createFixture();
+      const cs1 = setupVerifiableBox(f1, {
+        isAfter: (el) => el.classList.contains('other-hide'),
+        onVerify: (el) => { el.classList.remove('added-a'); },
+      });
+      const r1 = applyTransformation(
+        makeCompiled(f1, [
+          { id: 'addClass-0', type: 'addClass', targetId: 'e3', payload: { className: 'added-a' } },
+          { id: 'addClass-1', type: 'addClass', targetId: 'e3', payload: { className: 'other-hide' } },
+        ]),
+        { registry: f1.registry, expectedEpoch: f1.epoch, expectedHost: f1.host, rootElement: f1.rootEl, getComputedStyle: cs1, viewportWidth: 1200, viewportHeight: 900 }
+      );
+      assert.equal(r1.success, false);
+      assert.equal(r1.status, 'partial');
+      assert.equal(r1.verification.status, 'rollback-partial');
+      const rb1 = r1.verification.rollbacks[0];
+      assert.equal(rb1.status, 'partial');
+      assert.ok(rb1.results.some((x) => x.name === 'added-a' && x.status === 'conflict' && x.error.code === 'ROLLBACK_CLASS_CONFLICT'));
+      assert.ok(rb1.results.some((x) => x.name === 'other-hide' && x.status === 'restored'));
+      assert.equal(f1.boxEl.classList.contains('other-hide'), false);
+      assert.equal(f1.boxEl.classList.contains('added-a'), false);
+      assert.ok(r1.undoRecord);
+      assert.equal(r1.undoRecord.elements[0].classes.has('added-a'), true);
+      assert.equal(r1.undoRecord.elements[0].classes.has('other-hide'), false);
+
+      // External re-addition after removeClass
+      const f2 = createFixture();
+      f2.boxEl.classList.add('orig-cls');
+      const cs2 = setupVerifiableBox(f2, {
+        isAfter: (el) => el.classList.contains('trigger-hide'),
+        onVerify: (el) => { el.classList.add('orig-cls'); },
+      });
+      const r2 = applyTransformation(
+        makeCompiled(f2, [
+          { id: 'removeClass-0', type: 'removeClass', targetId: 'e3', payload: { className: 'orig-cls' } },
+          { id: 'addClass-1', type: 'addClass', targetId: 'e3', payload: { className: 'trigger-hide' } },
+        ]),
+        { registry: f2.registry, expectedEpoch: f2.epoch, expectedHost: f2.host, rootElement: f2.rootEl, getComputedStyle: cs2, viewportWidth: 1200, viewportHeight: 900 }
+      );
+      assert.equal(r2.verification.status, 'rollback-partial');
+      assert.equal(f2.boxEl.classList.contains('orig-cls'), true, 'must not remove externally re-added class');
+      assert.equal(f2.boxEl.classList.contains('trigger-hide'), false);
+      assert.ok(r2.verification.rollbacks[0].results.some((x) => x.name === 'orig-cls' && x.error.code === 'ROLLBACK_CLASS_CONFLICT'));
+
+      // Repeated add -> remove preserves originalPresent=false, updates expectedPresent=false; external add conflicts
+      const f3 = createFixture();
+      const cs3 = setupVerifiableBox(f3, {
+        isAfter: (el) => el.classList.contains('hide-me'),
+        onVerify: (el) => { el.classList.add('toggle'); },
+      });
+      const r3 = applyTransformation(
+        makeCompiled(f3, [
+          { id: 'addClass-0', type: 'addClass', targetId: 'e3', payload: { className: 'toggle' } },
+          { id: 'removeClass-1', type: 'removeClass', targetId: 'e3', payload: { className: 'toggle' } },
+          { id: 'addClass-2', type: 'addClass', targetId: 'e3', payload: { className: 'hide-me' } },
+        ]),
+        { registry: f3.registry, expectedEpoch: f3.epoch, expectedHost: f3.host, rootElement: f3.rootEl, getComputedStyle: cs3, viewportWidth: 1200, viewportHeight: 900 }
+      );
+      assert.equal(f3.boxEl.classList.contains('toggle'), true, 'external add after toggle must not be removed');
+      assert.equal(f3.boxEl.classList.contains('hide-me'), false);
+      const toggleSnap = r3.undoRecord.elements[0].classes.get('toggle');
+      assert.deepEqual(toggleSnap, { originalPresent: false, expectedPresent: false });
+    });
+
+    it('handles normal setAttr/removeAttr rollback and detects external attribute edits independently', () => {
+      // Normal setAttr + removeAttr rollback (triggered by class-induced display:none after preflight passes)
+      const f1 = createFixture();
+      f1.boxEl.setAttribute('aria-label', 'Initial');
+      const cs1 = setupVerifiableBox(f1, {
+        isAfter: (el) => el.classList.contains('hide-trigger'),
+      });
+      const r1 = applyTransformation(
+        makeCompiled(f1, [
+          { id: 'setAttr-0', type: 'setAttr', targetId: 'e3', payload: { name: 'data-testid', value: 'ours' } },
+          { id: 'removeAttr-1', type: 'removeAttr', targetId: 'e3', payload: { name: 'aria-label' } },
+          { id: 'addClass-2', type: 'addClass', targetId: 'e3', payload: { className: 'hide-trigger' } },
+        ]),
+        { registry: f1.registry, expectedEpoch: f1.epoch, expectedHost: f1.host, rootElement: f1.rootEl, getComputedStyle: cs1, viewportWidth: 1200, viewportHeight: 900 }
+      );
+      assert.equal(r1.success, false);
+      assert.equal(r1.status, 'rolled-back');
+      assert.equal(f1.boxEl.hasAttribute('data-testid'), false);
+      assert.equal(f1.boxEl.getAttribute('aria-label'), 'Initial');
+      assert.equal(f1.boxEl.classList.contains('hide-trigger'), false);
+      assert.equal(r1.undoRecord, null);
+
+      // External value change after setAttr + external re-addition after removeAttr (while third attr restores)
+      const f2 = createFixture();
+      f2.boxEl.setAttribute('title', 'Old title');
+      const cs2 = setupVerifiableBox(f2, {
+        isAfter: (el) => el.classList.contains('hide-trigger'),
+        onVerify: (el) => {
+          el.setAttribute('data-testid', 'external-edit');
+          el.setAttribute('title', 'External title');
+        },
+      });
+      const r2 = applyTransformation(
+        makeCompiled(f2, [
+          { id: 'setAttr-0', type: 'setAttr', targetId: 'e3', payload: { name: 'data-testid', value: 'ours' } },
+          { id: 'removeAttr-1', type: 'removeAttr', targetId: 'e3', payload: { name: 'title' } },
+          { id: 'setAttr-2', type: 'setAttr', targetId: 'e3', payload: { name: 'data-cy', value: 'clean' } },
+          { id: 'addClass-3', type: 'addClass', targetId: 'e3', payload: { className: 'hide-trigger' } },
+        ]),
+        { registry: f2.registry, expectedEpoch: f2.epoch, expectedHost: f2.host, rootElement: f2.rootEl, getComputedStyle: cs2, viewportWidth: 1200, viewportHeight: 900 }
+      );
+      assert.equal(r2.success, false);
+      assert.equal(r2.status, 'partial');
+      assert.equal(r2.verification.status, 'rollback-partial');
+      const rb2 = r2.verification.rollbacks[0];
+      assert.ok(rb2.results.some((x) => x.name === 'data-testid' && x.error.code === 'ROLLBACK_ATTR_CONFLICT'));
+      assert.ok(rb2.results.some((x) => x.name === 'title' && x.error.code === 'ROLLBACK_ATTR_CONFLICT'));
+      assert.ok(rb2.results.some((x) => x.name === 'data-cy' && x.status === 'restored'));
+      assert.equal(f2.boxEl.getAttribute('data-testid'), 'external-edit');
+      assert.equal(f2.boxEl.getAttribute('title'), 'External title');
+      assert.equal(f2.boxEl.hasAttribute('data-cy'), false);
+      assert.equal(f2.boxEl.classList.contains('hide-trigger'), false);
+      assert.equal(r2.undoRecord.elements[0].attrs.has('data-testid'), true);
+      assert.equal(r2.undoRecord.elements[0].attrs.has('title'), true);
+      assert.equal(r2.undoRecord.elements[0].attrs.has('data-cy'), false);
+
+      // Repeated setAttr -> setAttr preserves original and updates expected
+      const f3 = createFixture();
+      f3.boxEl.setAttribute('data-testid', 'orig');
+      const cs3 = setupVerifiableBox(f3, {
+        isAfter: (el) => el.classList.contains('hide-trigger'),
+        onVerify: (el) => { el.removeAttribute('data-testid'); },
+      });
+      const r3 = applyTransformation(
+        makeCompiled(f3, [
+          { id: 'setAttr-0', type: 'setAttr', targetId: 'e3', payload: { name: 'data-testid', value: 'step-1' } },
+          { id: 'setAttr-1', type: 'setAttr', targetId: 'e3', payload: { name: 'data-testid', value: 'step-2' } },
+          { id: 'addClass-2', type: 'addClass', targetId: 'e3', payload: { className: 'hide-trigger' } },
+        ]),
+        { registry: f3.registry, expectedEpoch: f3.epoch, expectedHost: f3.host, rootElement: f3.rootEl, getComputedStyle: cs3, viewportWidth: 1200, viewportHeight: 900 }
+      );
+      assert.equal(f3.boxEl.hasAttribute('data-testid'), false, 'external removal must not be overwritten');
+      assert.equal(f3.boxEl.classList.contains('hide-trigger'), false);
+      assert.deepEqual(r3.undoRecord.elements[0].attrs.get('data-testid'), {
+        original: { existed: true, value: 'orig' },
+        expected: { existed: true, value: 'step-2' },
+      });
+    });
+
+    it('reports accurate partial status across mixed style/class/attr rollback and conflict-safe undoTransformation()', () => {
+      const f = createFixture();
+      const cs = setupVerifiableBox(f, {
+        isAfter: (el) => el.classList.contains('hide-it'),
+        onVerify: (el) => {
+          el.style.setProperty('font-weight', 'bold'); // style conflict
+          el.classList.remove('touched-cls');           // class conflict
+        },
+      });
+      const r = applyTransformation(
+        makeCompiled(f, [
+          { id: 'style-0', type: 'style', targetId: 'e3', payload: { color: 'red' } },
+          { id: 'addClass-1', type: 'addClass', targetId: 'e3', payload: { className: 'touched-cls' } },
+          { id: 'addClass-2', type: 'addClass', targetId: 'e3', payload: { className: 'hide-it' } },
+          { id: 'setAttr-3', type: 'setAttr', targetId: 'e3', payload: { name: 'data-cy', value: 'val' } },
+        ]),
+        { registry: f.registry, expectedEpoch: f.epoch, expectedHost: f.host, rootElement: f.rootEl, getComputedStyle: cs, viewportWidth: 1200, viewportHeight: 900 }
+      );
+      assert.equal(r.success, false);
+      assert.equal(r.status, 'partial');
+      assert.equal(r.verification.status, 'rollback-partial');
+      const rb = r.verification.rollbacks[0];
+      assert.equal(rb.status, 'partial');
+      assert.equal(rb.conflictCount, 2);
+      assert.equal(rb.restoredCount, 2);
+      assert.equal(f.boxEl.classList.contains('hide-it'), false);
+      assert.equal(f.boxEl.hasAttribute('data-cy'), false);
+      assert.equal(f.boxEl.style.getPropertyValue('font-weight'), 'bold');
+      assert.equal(f.boxEl.classList.contains('touched-cls'), false);
+      assert.ok(r.undoRecord);
+      assert.ok(r.undoRecord.elements[0].style);
+      assert.equal(r.undoRecord.elements[0].classes.has('touched-cls'), true);
+      assert.equal(r.undoRecord.elements[0].attrs.size, 0);
+
+      // Direct undoTransformation() conflict detection for class, attr, and malformed legacy snapshots
+      const fUndo = createFixture();
+      const applied = applyTransformation(
+        makeCompiled(fUndo, [
+          { id: 'addClass-0', type: 'addClass', targetId: 'e3', payload: { className: 'u-cls' } },
+          { id: 'setAttr-1', type: 'setAttr', targetId: 'e3', payload: { name: 'data-cy', value: 'u-val' } },
+          { id: 'addClass-2', type: 'addClass', targetId: 'e3', payload: { className: 'u-clean' } },
+        ]),
+        { registry: fUndo.registry, expectedEpoch: fUndo.epoch, expectedHost: fUndo.host, rootElement: fUndo.rootEl }
+      );
+      fUndo.boxEl.classList.remove('u-cls');
+      fUndo.boxEl.setAttribute('data-cy', 'external');
+      const undoRes = undoTransformation(applied.undoRecord);
+      assert.equal(undoRes.success, false);
+      assert.equal(undoRes.status, 'partial');
+      assert.equal(undoRes.conflictCount, 2);
+      assert.equal(undoRes.restoredCount, 1);
+      assert.ok(undoRes.results.some((x) => x.name === 'u-cls' && x.error.code === 'UNDO_CLASS_CONFLICT'));
+      assert.ok(undoRes.results.some((x) => x.name === 'data-cy' && x.error.code === 'UNDO_ATTR_CONFLICT'));
+      assert.equal(fUndo.boxEl.getAttribute('data-cy'), 'external');
+      assert.equal(fUndo.boxEl.classList.contains('u-clean'), false);
+
+      // Legacy boolean/unwrapped snapshot format fails explicitly (never silently overwrites)
+      const legacyUndo = undoTransformation({
+        epoch: 1,
+        elements: [{
+          targetId: 'e3',
+          ref: new WeakRef(fUndo.boxEl),
+          style: null,
+          classes: new Map([['legacy-cls', false]]),
+          attrs: new Map([['data-cy', { existed: false, value: null }]]),
+        }],
+      });
+      assert.equal(legacyUndo.success, false);
+      assert.equal(legacyUndo.failedCount, 2);
+      assert.ok(legacyUndo.results.some((x) => x.error.code === 'INVALID_CLASS_SNAPSHOT'));
+      assert.ok(legacyUndo.results.some((x) => x.error.code === 'INVALID_ATTR_SNAPSHOT'));
+    });
+  });
+
+  describe('Partial class/attribute mutation recovery (Stage 3D.2C.4.2)', () => {
+    function makeMeta(overrides = {}) {
+      return {
+        tier: 'content-bearing',
+        hasOwnText: true,
+        hasInteractiveDescendant: false,
+        hasContentDescendant: false,
+        isAccessibilityHidden: false,
+        isExplicitlyDecorative: false,
+        protect: null,
+        complete: true,
+        ...overrides,
+      };
+    }
+
+    function makeCompiled(f, instructions) {
+      return {
+        success: true,
+        instructions: instructions.map((instr, idx) => ({ order: idx, sourceIndex: idx, ...instr })),
+        global: {},
+        diagnostics: [],
+        blueprintMetadata: {
+          version: '0.1',
+          epoch: f.epoch,
+          host: f.host,
+          title: 'PartialRecovery',
+          viewport: [1200, 900],
+          colorScheme: 'light',
+          root: 'e1',
+          elementCount: 5,
+        },
+      };
+    }
+
+    function setupVerifiableBox(f, opts = {}) {
+      f.registry.setMeta('e3', makeMeta());
+      f.boxEl.getBoundingClientRect = () => ({ left: 10, top: 60, right: 210, bottom: 160, width: 200, height: 100 });
+      return (el) => {
+        const hidden = Boolean(el === f.boxEl && opts.hideWhen && opts.hideWhen(el));
+        return {
+          getPropertyValue: (name) => ({
+            display: hidden ? 'none' : 'block',
+            visibility: 'visible',
+            opacity: '1',
+            color: 'rgb(0,0,0)',
+            'background-color': 'rgb(255,255,255)',
+            position: 'static',
+            'z-index': 'auto',
+          }[name] ?? ''),
+        };
+      };
+    }
+
+    it('recovers first-touch partial mutations for all four class/attr ops when DOM changes then throws', () => {
+      // 1. ADD_CLASS
+      const fAdd = createFixture();
+      const origAdd = fAdd.boxEl.classList.add.bind(fAdd.boxEl.classList);
+      fAdd.boxEl.classList.add = (...list) => { origAdd(...list); throw new Error('add threw after mutating'); };
+      const rAdd = applyTransformation(
+        makeCompiled(fAdd, [{ id: 'addClass-0', type: 'addClass', targetId: 'e3', payload: { className: 'p-add' } }]),
+        { registry: fAdd.registry, expectedEpoch: fAdd.epoch, expectedHost: fAdd.host, rootElement: fAdd.rootEl }
+      );
+      assert.equal(rAdd.success, false);
+      assert.equal(rAdd.status, 'partial');
+      assert.equal(rAdd.appliedCount, 0);
+      assert.equal(rAdd.failedCount, 1);
+      assert.equal(rAdd.results[0].changed, true);
+      assert.equal(rAdd.results[0].error.code, 'DOM_MUTATION_ERROR');
+      assert.deepEqual(rAdd.undoRecord.elements[0].classes.get('p-add'), { originalPresent: false, expectedPresent: true });
+      fAdd.boxEl.classList.add = origAdd;
+      assert.equal(undoTransformation(rAdd.undoRecord).success, true);
+      assert.equal(fAdd.boxEl.classList.contains('p-add'), false);
+
+      // 2. REMOVE_CLASS
+      const fRem = createFixture();
+      fRem.boxEl.classList.add('p-rem');
+      const origRem = fRem.boxEl.classList.remove.bind(fRem.boxEl.classList);
+      fRem.boxEl.classList.remove = (...list) => { origRem(...list); throw new Error('remove threw after mutating'); };
+      const rRem = applyTransformation(
+        makeCompiled(fRem, [{ id: 'removeClass-0', type: 'removeClass', targetId: 'e3', payload: { className: 'p-rem' } }]),
+        { registry: fRem.registry, expectedEpoch: fRem.epoch, expectedHost: fRem.host, rootElement: fRem.rootEl }
+      );
+      assert.equal(rRem.success, false);
+      assert.equal(rRem.status, 'partial');
+      assert.equal(rRem.appliedCount, 0);
+      assert.equal(rRem.failedCount, 1);
+      assert.equal(rRem.results[0].changed, true);
+      assert.deepEqual(rRem.undoRecord.elements[0].classes.get('p-rem'), { originalPresent: true, expectedPresent: false });
+      fRem.boxEl.classList.remove = origRem;
+      assert.equal(undoTransformation(rRem.undoRecord).success, true);
+      assert.equal(fRem.boxEl.classList.contains('p-rem'), true);
+
+      // 3. SET_ATTR
+      const fSet = createFixture();
+      fSet.boxEl.setAttribute('data-testid', 'orig');
+      const origSet = fSet.boxEl.setAttribute.bind(fSet.boxEl);
+      fSet.boxEl.setAttribute = (k, v) => { origSet(k, v); throw new Error('setAttribute threw after mutating'); };
+      const rSet = applyTransformation(
+        makeCompiled(fSet, [{ id: 'setAttr-0', type: 'setAttr', targetId: 'e3', payload: { name: 'data-testid', value: 'new' } }]),
+        { registry: fSet.registry, expectedEpoch: fSet.epoch, expectedHost: fSet.host, rootElement: fSet.rootEl }
+      );
+      assert.equal(rSet.success, false);
+      assert.equal(rSet.status, 'partial');
+      assert.equal(rSet.appliedCount, 0);
+      assert.equal(rSet.failedCount, 1);
+      assert.equal(rSet.results[0].changed, true);
+      assert.deepEqual(rSet.undoRecord.elements[0].attrs.get('data-testid'), {
+        original: { existed: true, value: 'orig' },
+        expected: { existed: true, value: 'new' },
+      });
+      fSet.boxEl.setAttribute = origSet;
+      assert.equal(undoTransformation(rSet.undoRecord).success, true);
+      assert.equal(fSet.boxEl.getAttribute('data-testid'), 'orig');
+
+      // 4. REMOVE_ATTR
+      const fRm = createFixture();
+      fRm.boxEl.setAttribute('title', 'keep-me');
+      const origRm = fRm.boxEl.removeAttribute.bind(fRm.boxEl);
+      fRm.boxEl.removeAttribute = (k) => { origRm(k); throw new Error('removeAttribute threw after mutating'); };
+      const rRm = applyTransformation(
+        makeCompiled(fRm, [{ id: 'removeAttr-0', type: 'removeAttr', targetId: 'e3', payload: { name: 'title' } }]),
+        { registry: fRm.registry, expectedEpoch: fRm.epoch, expectedHost: fRm.host, rootElement: fRm.rootEl }
+      );
+      assert.equal(rRm.success, false);
+      assert.equal(rRm.status, 'partial');
+      assert.equal(rRm.appliedCount, 0);
+      assert.equal(rRm.failedCount, 1);
+      assert.equal(rRm.results[0].changed, true);
+      assert.deepEqual(rRm.undoRecord.elements[0].attrs.get('title'), {
+        original: { existed: true, value: 'keep-me' },
+        expected: { existed: false, value: null },
+      });
+      fRm.boxEl.removeAttribute = origRm;
+      assert.equal(undoTransformation(rRm.undoRecord).success, true);
+      assert.equal(fRm.boxEl.getAttribute('title'), 'keep-me');
+    });
+
+    it('updates expected state on repeated partial mutations, triggers clean rollback, and respects external edits', () => {
+      // Repeated class add -> remove (throws after removing) -> verified rollback restores cleanly
+      const fCls = createFixture();
+      const origRem = fCls.boxEl.classList.remove.bind(fCls.boxEl.classList);
+      fCls.boxEl.classList.remove = (...list) => {
+        origRem(...list);
+        if (list.includes('rep-cls')) throw new Error('remove threw');
+      };
+      const csCls = setupVerifiableBox(fCls, { hideWhen: (el) => el.classList.contains('hide-trigger') });
+      const rCls = applyTransformation(
+        makeCompiled(fCls, [
+          { id: 'addClass-0', type: 'addClass', targetId: 'e3', payload: { className: 'rep-cls' } },
+          { id: 'removeClass-1', type: 'removeClass', targetId: 'e3', payload: { className: 'rep-cls' } },
+          { id: 'addClass-2', type: 'addClass', targetId: 'e3', payload: { className: 'hide-trigger' } },
+        ]),
+        { registry: fCls.registry, expectedEpoch: fCls.epoch, expectedHost: fCls.host, rootElement: fCls.rootEl, getComputedStyle: csCls, viewportWidth: 1200, viewportHeight: 900 }
+      );
+      assert.equal(rCls.appliedCount, 2);
+      assert.equal(rCls.failedCount, 1);
+      assert.equal(rCls.results[1].changed, true);
+      assert.equal(rCls.verification.status, 'rolled-back');
+      assert.equal(fCls.boxEl.classList.contains('rep-cls'), false);
+      assert.equal(fCls.boxEl.classList.contains('hide-trigger'), false);
+      assert.equal(rCls.undoRecord, null);
+
+      // Repeated setAttr -> setAttr (throws after changing to 'v2') -> external edit to 'ext' causes conflict
+      const fAttr = createFixture();
+      fAttr.boxEl.setAttribute('data-testid', 'orig');
+      const origSet = fAttr.boxEl.setAttribute.bind(fAttr.boxEl);
+      let count = 0;
+      fAttr.boxEl.setAttribute = (k, v) => {
+        count++;
+        origSet(k, v);
+        if (count === 2) throw new Error('second setAttribute threw');
+      };
+      const rAttr = applyTransformation(
+        makeCompiled(fAttr, [
+          { id: 'setAttr-0', type: 'setAttr', targetId: 'e3', payload: { name: 'data-testid', value: 'v1' } },
+          { id: 'setAttr-1', type: 'setAttr', targetId: 'e3', payload: { name: 'data-testid', value: 'v2' } },
+        ]),
+        { registry: fAttr.registry, expectedEpoch: fAttr.epoch, expectedHost: fAttr.host, rootElement: fAttr.rootEl }
+      );
+      assert.equal(rAttr.appliedCount, 1);
+      assert.equal(rAttr.failedCount, 1);
+      assert.equal(rAttr.results[1].changed, true);
+      assert.deepEqual(rAttr.undoRecord.elements[0].attrs.get('data-testid'), {
+        original: { existed: true, value: 'orig' },
+        expected: { existed: true, value: 'v2' },
+      });
+      // External modification after partial mutation must conflict rather than overwrite
+      origSet('data-testid', 'external');
+      const undoConflict = undoTransformation(rAttr.undoRecord);
+      assert.equal(undoConflict.success, false);
+      assert.equal(undoConflict.status, 'conflict');
+      assert.equal(undoConflict.results[0].error.code, 'UNDO_ATTR_CONFLICT');
+      assert.equal(fAttr.boxEl.getAttribute('data-testid'), 'external');
+    });
+
+    it('cleans up newly created snapshots when mutation throws without changing DOM', () => {
+      const f = createFixture();
+      f.boxEl.classList.add = () => { throw new Error('clean fail add'); };
+      f.boxEl.setAttribute = () => { throw new Error('clean fail set'); };
+      const r = applyTransformation(
+        makeCompiled(f, [
+          { id: 'addClass-0', type: 'addClass', targetId: 'e3', payload: { className: 'no-op-fail' } },
+          { id: 'setAttr-1', type: 'setAttr', targetId: 'e3', payload: { name: 'data-testid', value: 'nope' } },
+        ]),
+        { registry: f.registry, expectedEpoch: f.epoch, expectedHost: f.host, rootElement: f.rootEl }
+      );
+      assert.equal(r.success, false);
+      assert.equal(r.status, 'failed');
+      assert.equal(r.appliedCount, 0);
+      assert.equal(r.failedCount, 2);
+      assert.equal(r.results[0].changed, false);
+      assert.equal(r.results[1].changed, false);
+      assert.equal(r.undoRecord, null);
+    });
+
+    it('preserves snapshot conservatively and refuses blind overwrite when re-reading DOM state throws', () => {
+      // Class re-read throws (only after add mutates)
+      const fCls = createFixture();
+      const origContains = fCls.boxEl.classList.contains.bind(fCls.boxEl.classList);
+      let afterAdd = false;
+      fCls.boxEl.classList.contains = (c) => {
+        if (afterAdd && c === 'uncertain-cls') throw new Error('contains exploded in catch');
+        return origContains(c);
+      };
+      const origAdd = fCls.boxEl.classList.add.bind(fCls.boxEl.classList);
+      fCls.boxEl.classList.add = (...list) => {
+        origAdd(...list);
+        afterAdd = true;
+        throw new Error('add exploded');
+      };
+      const rCls = applyTransformation(
+        makeCompiled(fCls, [{ id: 'addClass-0', type: 'addClass', targetId: 'e3', payload: { className: 'uncertain-cls' } }]),
+        { registry: fCls.registry, expectedEpoch: fCls.epoch, expectedHost: fCls.host, rootElement: fCls.rootEl }
+      );
+      assert.equal(rCls.success, false);
+      assert.equal(rCls.appliedCount, 0);
+      assert.equal(rCls.failedCount, 1);
+      assert.equal(rCls.results[0].outcomeUnverified, true);
+      assert.match(rCls.results[0].error.message, /could not be verified/i);
+      assert.ok(rCls.undoRecord);
+      assert.equal(rCls.undoRecord.elements[0].classes.get('uncertain-cls').uncertain, true);
+      // Restore contains so undo runs and confirms conflict instead of overwriting
+      fCls.boxEl.classList.contains = origContains;
+      const undoCls = undoTransformation(rCls.undoRecord);
+      assert.equal(undoCls.success, false);
+      assert.equal(undoCls.status, 'conflict');
+      assert.equal(undoCls.results[0].error.code, 'UNDO_CLASS_CONFLICT');
+      assert.equal(fCls.boxEl.classList.contains('uncertain-cls'), true, 'must not blindly overwrite uncertain state');
+
+      // Attr re-read throws (only after setAttribute mutates)
+      const fAttr = createFixture();
+      const origHasAttr = fAttr.boxEl.hasAttribute.bind(fAttr.boxEl);
+      let afterSetAttr = false;
+      fAttr.boxEl.hasAttribute = (k) => {
+        if (afterSetAttr && k === 'data-testid') throw new Error('hasAttribute exploded in catch');
+        return origHasAttr(k);
+      };
+      const origSetAttr = fAttr.boxEl.setAttribute.bind(fAttr.boxEl);
+      fAttr.boxEl.setAttribute = (k, v) => {
+        origSetAttr(k, v);
+        afterSetAttr = true;
+        throw new Error('setAttribute exploded');
+      };
+      const rAttr = applyTransformation(
+        makeCompiled(fAttr, [{ id: 'setAttr-0', type: 'setAttr', targetId: 'e3', payload: { name: 'data-testid', value: 'u' } }]),
+        { registry: fAttr.registry, expectedEpoch: fAttr.epoch, expectedHost: fAttr.host, rootElement: fAttr.rootEl }
+      );
+      assert.equal(rAttr.success, false);
+      assert.equal(rAttr.appliedCount, 0);
+      assert.equal(rAttr.failedCount, 1);
+      assert.equal(rAttr.results[0].outcomeUnverified, true);
+      assert.match(rAttr.results[0].error.message, /could not be verified/i);
+      assert.ok(rAttr.undoRecord);
+      assert.equal(rAttr.undoRecord.elements[0].attrs.get('data-testid').uncertain, true);
+      fAttr.boxEl.hasAttribute = origHasAttr;
+      const undoAttr = undoTransformation(rAttr.undoRecord);
+      assert.equal(undoAttr.success, false);
+      assert.equal(undoAttr.status, 'conflict');
+      assert.equal(undoAttr.results[0].error.code, 'UNDO_ATTR_CONFLICT');
+      assert.equal(fAttr.boxEl.getAttribute('data-testid'), 'u', 'must not blindly overwrite uncertain state');
+    });
+
+    it('preserves uncertainty and original first-touch state across subsequent success, no-op, throw, and solo failure (Stage 3D.2C.4.3)', () => {
+      // 1. Uncertain class snapshot followed by no-op + successful mutation -> uncertain MUST remain true
+      const fCls = createFixture();
+      const origContains = fCls.boxEl.classList.contains.bind(fCls.boxEl.classList);
+      const origAdd = fCls.boxEl.classList.add.bind(fCls.boxEl.classList);
+      let failAddOnce = true;
+      let throwContainsOnce = false;
+      fCls.boxEl.classList.contains = (c) => {
+        if (throwContainsOnce && c === 'u-cls') {
+          throwContainsOnce = false;
+          throw new Error('contains failed in catch');
+        }
+        return origContains(c);
+      };
+      fCls.boxEl.classList.add = (...list) => {
+        origAdd(...list);
+        if (failAddOnce && list.includes('u-cls')) {
+          failAddOnce = false;
+          throwContainsOnce = true;
+          throw new Error('first add threw');
+        }
+      };
+
+      const rCls = applyTransformation(
+        makeCompiled(fCls, [
+          { id: 'addClass-0', type: 'addClass', targetId: 'e3', payload: { className: 'u-cls' } },
+          { id: 'addClass-1', type: 'addClass', targetId: 'e3', payload: { className: 'u-cls' } }, // no-op
+          { id: 'removeClass-2', type: 'removeClass', targetId: 'e3', payload: { className: 'u-cls' } }, // succeeds
+        ]),
+        { registry: fCls.registry, expectedEpoch: fCls.epoch, expectedHost: fCls.host, rootElement: fCls.rootEl }
+      );
+      const clsSnap = rCls.undoRecord.elements[0].classes.get('u-cls');
+      assert.equal(clsSnap.originalPresent, false);
+      assert.equal(clsSnap.uncertain, true);
+      assert.equal(rCls.requiresRuntimeVerification, true);
+      assert.equal(undoTransformation(rCls.undoRecord).status, 'conflict');
+
+      // 2. Uncertain attr snapshot followed by successful attr mutation -> uncertain MUST remain true
+      const fAttr = createFixture();
+      fAttr.boxEl.setAttribute('data-testid', 'orig');
+      const origHasAttr = fAttr.boxEl.hasAttribute.bind(fAttr.boxEl);
+      const origSetAttr = fAttr.boxEl.setAttribute.bind(fAttr.boxEl);
+      let failSetOnce = true;
+      let throwHasOnce = false;
+      fAttr.boxEl.hasAttribute = (k) => {
+        if (throwHasOnce && k === 'data-testid') {
+          throwHasOnce = false;
+          throw new Error('hasAttribute failed in catch');
+        }
+        return origHasAttr(k);
+      };
+      fAttr.boxEl.setAttribute = (k, v) => {
+        origSetAttr(k, v);
+        if (failSetOnce && k === 'data-testid') {
+          failSetOnce = false;
+          throwHasOnce = true;
+          throw new Error('first setAttribute threw');
+        }
+      };
+
+      const rAttr = applyTransformation(
+        makeCompiled(fAttr, [
+          { id: 'setAttr-0', type: 'setAttr', targetId: 'e3', payload: { name: 'data-testid', value: 'v1' } },
+          { id: 'setAttr-1', type: 'setAttr', targetId: 'e3', payload: { name: 'data-testid', value: 'v1' } }, // no-op
+          { id: 'setAttr-2', type: 'setAttr', targetId: 'e3', payload: { name: 'data-testid', value: 'v2' } }, // succeeds
+        ]),
+        { registry: fAttr.registry, expectedEpoch: fAttr.epoch, expectedHost: fAttr.host, rootElement: fAttr.rootEl }
+      );
+      const attrSnap = rAttr.undoRecord.elements[0].attrs.get('data-testid');
+      assert.deepEqual(attrSnap.original, { existed: true, value: 'orig' });
+      assert.equal(attrSnap.uncertain, true);
+      assert.equal(undoTransformation(rAttr.undoRecord).status, 'conflict');
+      assert.equal(fAttr.boxEl.getAttribute('data-testid'), 'v2');
+
+      // 3. Uncertain snapshot followed by another throwing mutation whose re-read differs -> MUST stay uncertain
+      const fThrow2 = createFixture();
+      const origC2 = fThrow2.boxEl.classList.contains.bind(fThrow2.boxEl.classList);
+      const origA2 = fThrow2.boxEl.classList.add.bind(fThrow2.boxEl.classList);
+      const origR2 = fThrow2.boxEl.classList.remove.bind(fThrow2.boxEl.classList);
+      let throwC2 = false;
+      fThrow2.boxEl.classList.contains = (c) => {
+        if (throwC2 && c === 't-cls') {
+          throwC2 = false;
+          throw new Error('contains failed');
+        }
+        return origC2(c);
+      };
+      fThrow2.boxEl.classList.add = (...list) => {
+        origA2(...list);
+        throwC2 = true;
+        throw new Error('add threw');
+      };
+      fThrow2.boxEl.classList.remove = (...list) => {
+        origR2(...list);
+        throw new Error('remove threw after changing DOM');
+      };
+
+      const rThrow2 = applyTransformation(
+        makeCompiled(fThrow2, [
+          { id: 'addClass-0', type: 'addClass', targetId: 'e3', payload: { className: 't-cls' } },
+          { id: 'removeClass-1', type: 'removeClass', targetId: 'e3', payload: { className: 't-cls' } },
+        ]),
+        { registry: fThrow2.registry, expectedEpoch: fThrow2.epoch, expectedHost: fThrow2.host, rootElement: fThrow2.rootEl }
+      );
+      const t2Snap = rThrow2.undoRecord.elements[0].classes.get('t-cls');
+      assert.equal(t2Snap.originalPresent, false);
+      assert.equal(t2Snap.uncertain, true);
+
+      // 4. Solo uncertain snapshot (no other operation mutated) is still returned in undoRecord
+      const fSolo = createFixture();
+      const origCSolo = fSolo.boxEl.classList.contains.bind(fSolo.boxEl.classList);
+      let throwSolo = false;
+      fSolo.boxEl.classList.contains = (c) => {
+        if (throwSolo && c === 'solo-u') throw new Error('contains down');
+        return origCSolo(c);
+      };
+      const origASolo = fSolo.boxEl.classList.add.bind(fSolo.boxEl.classList);
+      fSolo.boxEl.classList.add = (...list) => {
+        origASolo(...list);
+        throwSolo = true;
+        throw new Error('add down');
+      };
+
+      const rSolo = applyTransformation(
+        makeCompiled(fSolo, [
+          { id: 'addClass-0', type: 'addClass', targetId: 'e3', payload: { className: 'solo-u' } },
+        ]),
+        { registry: fSolo.registry, expectedEpoch: fSolo.epoch, expectedHost: fSolo.host, rootElement: fSolo.rootEl }
+      );
+      assert.equal(rSolo.success, false);
+      assert.equal(rSolo.status, 'failed');
+      assert.equal(rSolo.appliedCount, 0);
+      assert.equal(rSolo.failedCount, 1);
+      assert.equal(rSolo.results[0].changed, false);
+      assert.equal(rSolo.results[0].outcomeUnverified, true);
+      assert.equal(rSolo.requiresRuntimeVerification, true);
+      assert.equal(rSolo.verification.status, 'unverifiable');
+      assert.ok(rSolo.undoRecord);
+      assert.equal(rSolo.undoRecord.elements[0].classes.get('solo-u').uncertain, true);
+      fSolo.boxEl.classList.contains = origCSolo;
+      const undoSolo = undoTransformation(rSolo.undoRecord);
+      assert.equal(undoSolo.status, 'conflict');
+      assert.equal(undoSolo.results[0].error.code, 'UNDO_CLASS_CONFLICT');
+    });
+  });
 });

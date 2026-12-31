@@ -260,4 +260,28 @@ describe('Real Inspector -> Validator -> Compiler -> Serialization Integration',
     assert.equal(roundTripped.global.colorScheme, 'dark');
     assert.deepEqual(roundTripped.global.cssVariables, { '--surface': '#111827', '--text': '#f9fafb' });
   });
+
+  it('rejects destructive preservation-policy plans against real serialize()/toPlannerView() output', () => {
+    const blueprint = buildRealPlannerViewBlueprint();
+    const plan = {
+      version: PLAN_VERSION,
+      intent: 'Hide main content and break button accessibility',
+      operations: [
+        { op: 'style', target: 'e7', set: { display: 'none' } },
+        { op: 'removeAttr', target: 'e6', attrs: ['aria-label'] },
+        { op: 'setAttr', target: 'e6', attrs: { tabindex: '-1' } },
+      ],
+    };
+
+    assert.equal(validatePlan(plan).valid, true);
+
+    const compiled = compilePlan(plan, blueprint);
+    assert.equal(compiled.success, false);
+    assert.ok(compiled.diagnostics.some((d) => d.code === 'DESTRUCTIVE_DISPLAY_NONE' && d.targetId === 'e7'));
+    assert.ok(compiled.diagnostics.some((d) => d.code === 'UNVERIFIED_REMOVE_ACCESSIBLE_NAME' && d.targetId === 'e6'));
+    assert.ok(compiled.diagnostics.some((d) => d.code === 'COMBINED_A11Y_NAME_AND_FOCUS_LOSS' && d.targetId === 'e6'));
+
+    const roundTripped = deserializeCompileResult(serializeCompileResult(compiled));
+    assert.deepEqual(roundTripped, compiled);
+  });
 });
